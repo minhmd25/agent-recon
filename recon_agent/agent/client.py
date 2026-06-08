@@ -1,0 +1,252 @@
+"""LLMClient — the single, budget-aware gateway to the language model (plan §6.7).
+
+The whole agent layer talks to the model through `complete_json()`, which always
+returns structured JSON (or None) — never free text we have to parse by hand
+(plan §6.7). Structured output is enforced via *forced tool use*: we hand the
+model exactly one tool whose `input_schema` IS the caller's schema and force it
+to call that tool, then read the tool_use block's `.input`. This is the
+recommended way to get schema-shaped output from Claude.
+
+Two providers:
+  - "anthropic": real calls via anthropic.AsyncAnthropic (model claude-opus-4-8;
+    confirmed via the claude-api skill). Opus 4.8 rejects temperature/top_p/top_k
+    and budget_tokens, so we send none of them.
+  - "fake": a deterministic stub derived purely from the schema, for offline
+    tests — no network, no API key. string->"test", integer->1, number->1,
+    boolean->False, array->[], object->{props...}.
+
+Budget (plan §5.4): calls and real token usage are tracked and checked against
+BudgetConfig. Budget is convergence, not safety — when it's exhausted the LLM
+branch stops but the deterministic crawl still produces a full report.
+"""
+
+from __future__ import annotations
+
+import os
+
+from ..config import BudgetConfig, LLMConfig
+
+# The structured-output tool is forced; this is its (arbitrary, stable) name.
+_TOOL_NAME = "emit"
+
+
+class LLMClient:
+    """Budget-aware, provider-agnostic JSON completion client."""
+
+    def __init__(self, llm_config: LLMConfig, budget: BudgetConfig):
+        self.llm_config = llm_config
+        self.budget = budget
+        self._calls = 0
+        self._tokens = 0
+        # Lazily-created anthropic.AsyncAnthropic instance (only for the real
+        # provider, and only once we actually make a call).
+        self._client = None
+
+    # ---- counters ------------------------------------------------------------
+
+    @property
+    def calls(self) -> int:
+        """Number of completion attempts made (incremented on every call)."""
+        return self._calls
+
+    @property
+    def tokens_used(self) -> int:
+        """Real input+output tokens consumed across all calls."""
+        return self._tokens
+
+    # ---- enablement / budget -------------------------------------------------
+
+    @property
+    def enabled(self) -> bool:
+        """Whether the client can actually do work.
+
+        False if the config disables the LLM, or — for the anthropic provider —
+        if no credential is present. A credential is either an x-api-key (from
+        api_key_env) or a bearer token (from auth_token_env) — a relay typically
+        uses the latter. The "fake" provider needs no key.
+        """
+        if not self.llm_config.enabled:
+            return False
+        if self.llm_config.provider == "anthropic":
+            return bool(self._resolve_credential()[1])
+        return True
+
+    def _resolve_credential(self) -> tuple[str, str | None]:
+        """Return (style, token) for auth.
+
+        style is "x-api-key" or "bearer"; token is the resolved secret or None.
+        Honors auth_style: "x-api-key" / "bearer" force a source; "auto" prefers
+        an x-api-key and falls back to a bearer token.
+        """
+        api_key = os.environ.get(self.llm_config.api_key_env)
+        bearer = os.environ.get(self.llm_config.auth_token_env)
+        style = self.llm_config.auth_style
+        if style == "x-api-key":
+            return "x-api-key", api_key
+        if style == "bearer":
+            return "bearer", bearer
+        # auto: x-api-key wins if present, else bearer.
+        if api_key:
+            return "x-api-key", api_key
+        return "bearer", bearer
+
+    def _resolve_base_url(self) -> str | None:
+        """Custom endpoint from config.base_url, else the env var, else None."""
+        return self.llm_config.base_url or os.environ.get(self.llm_config.base_url_env)
+
+    def budget_exceeded(self) -> bool:
+        """True once we've hit the call or token ceiling (plan §5.4)."""
+        return (
+            self._calls >= self.budget.max_llm_calls
+            or self._tokens >= self.budget.max_llm_tokens
+        )
+
+    # ---- the one entry point -------------------------------------------------
+
+    async def complete_json(
+        self, system: str, user: str, schema: dict, label: str = ""
+    ) -> dict | None:
+        """Return a JSON object matching `schema`, or None.
+
+        Returns None (and makes no model call) if the client is disabled or the
+        budget is already exhausted. Otherwise dispatches to the configured
+        provider. Always increments `self._calls`; the real provider also adds
+        the response's input+output tokens to `self._tokens`. Any error during a
+        real call is swallowed and returns None so the deterministic crawl
+        continues uninterrupted.
+
+        `label` is a free-form tag for the call site (e.g. "form_filler"); it is
+        only used for diagnostics and does not affect the request.
+        """
+        if not self.enabled or self.budget_exceeded():
+            return None
+
+        # Count the attempt regardless of provider or outcome.
+        self._calls += 1
+
+        if self.llm_config.provider == "fake":
+            return _stub_from_schema(schema)
+
+        if self.llm_config.provider == "anthropic":
+            return await self._complete_anthropic(system, user, schema)
+
+        # Unknown provider — treat like disabled (no work, no crash).
+        return None
+
+    # ---- anthropic provider --------------------------------------------------
+
+    def _ensure_client(self):
+        """Create (once) and return the AsyncAnthropic client.
+
+        Supports a custom Anthropic-compatible endpoint (base_url) and either
+        auth style: x-api-key (api_key=) or bearer (auth_token=). A local relay
+        such as http://localhost:20128/v1 typically wants base_url + bearer.
+        """
+        if self._client is None:
+            import anthropic
+
+            kwargs: dict = {}
+            base_url = self._resolve_base_url()
+            if base_url:
+                kwargs["base_url"] = base_url
+            style, token = self._resolve_credential()
+            if style == "bearer":
+                # auth_token => Authorization: Bearer <token>. The SDK still
+                # wants a non-empty api_key slot, so give it a placeholder.
+                kwargs["auth_token"] = token
+                kwargs["api_key"] = "placeholder-unused"
+            else:
+                kwargs["api_key"] = token
+            self._client = anthropic.AsyncAnthropic(**kwargs)
+        return self._client
+
+    async def _complete_anthropic(
+        self, system: str, user: str, schema: dict
+    ) -> dict | None:
+        """Force structured output via a single tool whose input_schema==schema.
+
+        We register one tool, force the model to call it (tool_choice), and read
+        the tool_use block's `.input` as our JSON object. Token usage is tracked
+        even when the response shape is unexpected.
+        """
+        client = self._ensure_client()
+
+        # A single tool whose input_schema is exactly the caller's schema. The
+        # model is forced to call it, so its `input` is our structured result.
+        tool = {
+            "name": _TOOL_NAME,
+            "description": "Return the result as structured JSON.",
+            "input_schema": schema,
+        }
+
+        try:
+            # NOTE: Opus 4.8 rejects temperature/top_p/top_k and budget_tokens —
+            # none are sent. max_tokens is the per-call ceiling from config.
+            response = await client.messages.create(
+                model=self.llm_config.model,
+                max_tokens=self.llm_config.max_tokens_per_call,
+                system=system,
+                messages=[{"role": "user", "content": user}],
+                tools=[tool],
+                tool_choice={"type": "tool", "name": _TOOL_NAME},
+            )
+        except Exception:
+            # Network/auth/rate-limit/etc — degrade gracefully to deterministic.
+            return None
+
+        # Track real token usage (input + output) against the budget.
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._tokens += (getattr(usage, "input_tokens", 0) or 0) + (
+                getattr(usage, "output_tokens", 0) or 0
+            )
+
+        # Pull the forced tool_use block's input — that is our JSON object.
+        for block in getattr(response, "content", []) or []:
+            if getattr(block, "type", None) == "tool_use":
+                data = getattr(block, "input", None)
+                if isinstance(data, dict):
+                    return data
+                return None
+
+        # Model didn't emit a tool_use block (shouldn't happen when forced).
+        return None
+
+
+# ---- deterministic stub generator (fake provider) ---------------------------
+
+
+def _stub_from_schema(schema: dict) -> dict:
+    """Build a deterministic JSON object from a (top-level object) schema.
+
+    Per the contract: string->"test", integer/number->1, boolean->False,
+    array->[], object->recurse over its properties. The top level is always
+    treated as an object so callers reliably get a dict back.
+    """
+    result: dict = {}
+    properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
+    for key, prop in properties.items():
+        result[key] = _stub_value(prop)
+    return result
+
+
+def _stub_value(prop: dict):
+    """Deterministic placeholder value for a single JSON-schema property."""
+    if not isinstance(prop, dict):
+        return "test"
+    ptype = prop.get("type")
+    # `type` may be a list (e.g. ["string", "null"]) — take the first concrete.
+    if isinstance(ptype, list):
+        ptype = next((t for t in ptype if t != "null"), ptype[0] if ptype else None)
+    if ptype == "string":
+        return "test"
+    if ptype == "integer" or ptype == "number":
+        return 1
+    if ptype == "boolean":
+        return False
+    if ptype == "array":
+        return []
+    if ptype == "object":
+        return _stub_from_schema(prop)
+    # Unknown/unspecified type — a string is the safest, most common default.
+    return "test"

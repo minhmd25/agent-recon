@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Recon Fixture SPA</title>
+</head>
+<body>
+  <nav>
+    <a href="#/dashboard" id="nav-dash">Dashboard</a>
+    <a href="#/users" id="nav-users">Users</a>
+    <a href="#/post/hello-world">Post Hello</a>
+    <a href="#/post/another-story">Post Another</a>
+    <a href="/server-page">Server Page</a>
+    <button id="logout-btn">Đăng xuất</button>
+    <button id="load-more" data-action="/api/items?page=2">Load more</button>
+    <button id="open-panel">Open Panel</button>
+  </nav>
+
+  <main id="app">loading…</main>
+
+  <!-- inline endpoints for the regex/JS extractor -->
+  <script>
+    window.API_BASE = "/api/v1";
+    const KNOWN_ENDPOINTS = ["/api/v1/profile", "/api/v1/settings", "/api/secret/keys"];
+  </script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

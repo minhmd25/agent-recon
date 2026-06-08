@@ -1,0 +1,47 @@
+# Example config for recon-agent.
+# Run: python -m recon_agent --config config.example.yaml
+#
+# Experimental mode: full-feature by default. Everything below is OPTIONAL — the
+# only required field is target_url. Uncomment to tighten behavior.
+
+target_url: "https://elearning-ptscmc.vnresource.net/login/index.php?loginredirect=1"
+
+headless: false            # set false to watch the browser
+# nav_timeout_ms: 15000
+# networkidle_ms: 2000      # quiet window before a route is "settled"
+# output_dir: "./recon_output"
+# stop_after_phase: null    # 0=boot 1=passive 2=crawl 3=agent (for debugging)
+
+scope:
+  # hosts: []               # empty => derived from target_url's host
+  enabled: true             # host scoping ON (stops crawl leaking to 3rd parties)
+  respect_robots: false     # experimental: ignore robots by default
+
+safety:
+  safe_mode: false          # true => destructive deny-list + idempotent-only forms
+  # rate_limit_rps: null    # e.g. 5 to throttle; null = no throttle
+  submit_mutating_forms: true   # aggressive default
+  require_auth: false
+
+budget:                     # convergence limits (NOT safety) — keep these
+  max_pages: 500
+  max_depth: 6
+  max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
+  max_llm_calls: 200
+  max_llm_tokens: 500000
+
+llm:
+  enabled: true             # false => deterministic crawl only (0 token)
+  provider: "anthropic"     # any Anthropic-compatible endpoint (incl. relays)
+  model: "gc/gemini-3-flash-preview"  # for a relay use its id, e.g. "cc/claude-opus-4-8"
+  # Custom endpoint (relay). Leave null to use the official API, or to pick it up
+  # from $ANTHROPIC_BASE_URL automatically.
+  # base_url: "http://localhost:20128/v1"
+  base_url_env: "http://localhost:20128/v1"
+  # Auth: "auto" reads x-api-key from api_key_env, else a bearer token from
+  # auth_token_env. Most relays want "bearer".
+  auth_style: "auto"        # auto | x-api-key | bearer
+  api_key_env: "ANTHROPIC_API_KEY"
+  auth_token_env: "ANTHROPIC_AUTH_TOKEN"
+  max_tokens_per_call: 1024
+  form_field_threshold: 3   # forms with more fields than this -> LLM fill

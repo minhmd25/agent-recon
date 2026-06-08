@@ -1,0 +1,73 @@
+# Python cache / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Recon outputs / generated reports
+recon_output*/
+output*/
+outputs*/
+reports*/
+*.jsonl
+*.har
+*.trace
+*.zip
+screenshots*/
+videos*/
+playwright-report/
+test-results/
+
+# Markdown docs/reports requested to stay local
+*.md
+
+# Local config, secrets, credentials, auth/session state
+.env
+.env.*
+*.local.yaml
+*.local.yml
+config.local.yaml
+config.local.yml
+secrets.*
+*_secret*
+*_secrets*
+*credential*
+*credentials*
+*token*
+*cookie*
+auth_state*.json
+storage_state*.json
+state*.json
+cookies*.json
+
+# Logs
+*.log
+logs/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Temporary files
+*.tmp
+*.temp
+.cache/
+tmp/
+temp/
