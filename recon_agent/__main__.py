@@ -56,6 +56,25 @@ def build_config(args: argparse.Namespace) -> ReconConfig:
     if args.llm_auth:
         config.llm.auth_style = args.llm_auth
 
+    # Authenticated recon
+    if args.username is not None:
+        config.auth.username = args.username
+        config.auth.enabled = True
+    if args.password is not None:
+        config.auth.password = args.password
+        config.auth.enabled = True
+    if args.login_url:
+        config.auth.login_url = args.login_url
+        config.auth.enabled = True
+    if args.no_auth:
+        config.auth.enabled = False
+
+    # Log level
+    if args.verbose:
+        config.log_level = "debug"
+    elif args.quiet:
+        config.log_level = "warning"
+
     return config.finalize()
 
 
@@ -87,6 +106,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--llm-auth", choices=["auto", "x-api-key", "bearer"],
                    default=None, help="auth style for the LLM endpoint "
                    "(bearer for most relays)")
+    # Authenticated recon
+    p.add_argument("--username", default=None,
+                   help="log in with this username before crawling")
+    p.add_argument("--password", default=None, help="password for --username")
+    p.add_argument("--login-url", default=None,
+                   help="page holding the login form (default: target URL)")
+    p.add_argument("--no-auth", action="store_true",
+                   help="disable login even if configured")
+    # Logging verbosity
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="debug-level logging")
+    p.add_argument("-q", "--quiet", action="store_true",
+                   help="warnings and errors only")
     return p.parse_args(argv)
 
 
@@ -98,6 +130,12 @@ async def _run(config: ReconConfig) -> dict:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     config = build_config(args)
+
+    # Initialize streaming logs before anything runs.
+    from .logsetup import setup_logging
+
+    setup_logging(config.log_level)
+
     # Build a transient client just to report its resolved LLM status/endpoint.
     from .agent.client import LLMClient
 
@@ -110,18 +148,25 @@ def main(argv: list[str] | None = None) -> int:
             if _probe.enabled
             else "DISABLED (no credential found)"
         )
+    auth_status = (
+        f"as {config.auth.username}" if config.auth.enabled else "anonymous"
+    )
     print(f"[recon-agent] target={config.target_url} "
           f"mode={'safe' if config.safety.safe_mode else 'aggressive'} "
+          f"auth={auth_status} "
           f"llm={llm_status} "
           f"scope={config.scope.hosts if config.scope.enabled else 'OFF'}")
     result = asyncio.run(_run(config))
     stats = result["export"]["stats"]
+    meta = result["meta"]
+    if config.auth.enabled:
+        print(f"[recon-agent] auth: "
+              f"{'logged in as ' + str(meta.get('auth_user')) if meta.get('authenticated') else 'NOT authenticated'}")
     print(f"[recon-agent] done: {stats['api_count']} api endpoints, "
           f"{stats['route_count']} routes, {stats['form_count']} forms, "
           f"{stats['action_count']} actions")
     print(f"[recon-agent] reports: {result['json_path']}  {result['md_path']}")
-    print(f"[recon-agent] llm: {result['meta']['llm_calls']} calls, "
-          f"{result['meta']['llm_tokens']} tokens")
+    print(f"[recon-agent] llm: {meta['llm_calls']} calls, {meta['llm_tokens']} tokens")
     return 0
 
 

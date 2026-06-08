@@ -36,6 +36,30 @@ class SafetyConfig(BaseModel):
     require_auth: bool = False        # gate the run behind an explicit ack
 
 
+class AuthConfig(BaseModel):
+    """Authenticated recon: log in before crawling (plan §6.2, UC2).
+
+    When enabled, Phase 0 navigates to the login page, fills the credential into
+    the detected username/password fields, submits, and verifies the session is
+    established — so the crawl sees pages/endpoints that require login. Field
+    names are auto-detected from the form; override only if detection fails.
+    """
+
+    enabled: bool = False
+    username: str | None = None
+    password: str | None = None
+    # Page that holds the login form. None => use target_url.
+    login_url: str | None = None
+    # Explicit field selectors/names — left None for auto-detection.
+    username_field: str | None = None
+    password_field: str | None = None
+    # A substring that, if present in the post-login page, confirms success;
+    # and one that, if present, means we are still logged out. Both optional —
+    # the default check is "the login form is gone and the URL changed".
+    success_text: str | None = None
+    failure_text: str | None = None
+
+
 class BudgetConfig(BaseModel):
     """Convergence limits — NOT safety. Stops infinite loops (crawl traps)."""
 
@@ -80,8 +104,10 @@ class ReconConfig(BaseModel):
     target_url: str
     scope: ScopeConfig = Field(default_factory=ScopeConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    log_level: str = "info"           # debug | info | warning | error
 
     headless: bool = True
     nav_timeout_ms: int = 15_000

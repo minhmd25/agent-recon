@@ -15,8 +15,11 @@ from collections import defaultdict
 from dataclasses import asdict
 from urllib.parse import urlparse
 
+from ..logsetup import get_logger
 from .models import ActionLog, ApiEndpoint, FormSpec, UiRoute
 from .normalize import normalize_url, template_path
+
+log = get_logger("net")
 
 
 class EndpointStore:
@@ -105,6 +108,8 @@ class EndpointStore:
             existing.merge(ep)
             return existing
         self._api[ep.key()] = ep
+        # Stream each genuinely-new endpoint so the operator sees discovery live.
+        log.info("+ %-4s %s  [%s]", ep.method, ep.url_template, source)
         return ep
 
     def attach_status(self, method: str, url: str, status: int) -> None:
@@ -153,6 +158,7 @@ class EndpointStore:
         if existing:
             return existing
         self._routes[route.key()] = route
+        log.info("route %s  (via %s)", tmpl, discovered_via)
         return route
 
     def has_route(self, path: str) -> bool:

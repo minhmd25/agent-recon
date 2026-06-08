@@ -17,12 +17,15 @@ are flagged for the LLM (UC4, v1.1); we do not click blindly.
 from __future__ import annotations
 
 from ..config import ReconConfig
+from ..logsetup import get_logger
 from ..safety.guards import should_skip_interaction
 from ..safety.rate_limit import RateLimiter
 from ..store.endpoint_store import EndpointStore
 from ..store.models import ActionLog
 from .collectors import drain_init_calls, drain_routes
 from .dom_extract import extract_interactions, parse_forms
+
+log = get_logger("crawl")
 
 
 class SpaNavigator:
@@ -47,10 +50,18 @@ class SpaNavigator:
     def page(self):
         return self.engine.page
 
-    async def crawl(self, base_url: str) -> None:
-        """Entry point: BFS over routes starting from base_url."""
-        # queue of (path, depth); start with the base route.
+    async def crawl(self, base_url: str, seeds: list[str] | None = None) -> None:
+        """Entry point: BFS over routes starting from base_url.
+
+        `seeds` are extra start URLs (e.g. a post-login landing page) queued at
+        depth 0 alongside base_url, so an authenticated area is explored even
+        when it isn't linked from the public entry point.
+        """
+        # queue of (path, depth); start with the base route + any seeds.
         queue: list[tuple[str, int]] = [(base_url, 0)]
+        for s in seeds or []:
+            if s and s != base_url:
+                queue.append((s, 0))
         seen_targets: set[str] = set()
 
         while queue and self._pages_visited < self.config.budget.max_pages:
@@ -62,6 +73,8 @@ class SpaNavigator:
             seen_targets.add(target)
 
             await self.rate.acquire()
+            log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
+                     self._pages_visited + 1, self.config.budget.max_pages)
             await self._visit_base(target)
             self._pages_visited += 1
 

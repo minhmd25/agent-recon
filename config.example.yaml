@@ -30,14 +30,27 @@ budget:                     # convergence limits (NOT safety) — keep these
   max_llm_calls: 200
   max_llm_tokens: 500000
 
+# Authenticated recon (optional): log in with a credential before crawling so
+# the tool sees pages/endpoints only available to a logged-in user.
+auth:
+  enabled: true
+  username: "admin"
+  password: "Vnr@1234"
+  # login_url: null         # null => use target_url (the page with the form)
+  # Field names are auto-detected from the login form; override if detection
+  # fails for an unusual form:
+  # username_field: "username"
+  # password_field: "password"
+
 llm:
   enabled: true             # false => deterministic crawl only (0 token)
   provider: "anthropic"     # any Anthropic-compatible endpoint (incl. relays)
   model: "gc/gemini-3-flash-preview"  # for a relay use its id, e.g. "cc/claude-opus-4-8"
-  # Custom endpoint (relay). Leave null to use the official API, or to pick it up
-  # from $ANTHROPIC_BASE_URL automatically.
-  # base_url: "http://localhost:20128/v1"
-  base_url_env: "http://localhost:20128/v1"
+  # Custom endpoint (relay). The model talks to this URL. Leave null to use the
+  # official Anthropic API, or set base_url here. base_url_env is the NAME of an
+  # env var to read the URL from (NOT the URL itself).
+  base_url: "http://localhost:20128/v1"
+  base_url_env: "ANTHROPIC_BASE_URL"
   # Auth: "auto" reads x-api-key from api_key_env, else a bearer token from
   # auth_token_env. Most relays want "bearer".
   auth_style: "auto"        # auto | x-api-key | bearer
