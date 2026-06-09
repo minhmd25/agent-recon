@@ -7,6 +7,9 @@ Runs with LLM disabled (fake/off) so it is deterministic and offline. Asserts:
   - reports are written
 """
 
+import json
+from pathlib import Path
+
 import pytest
 
 from recon_agent.config import LLMConfig, ReconConfig
@@ -88,3 +91,17 @@ async def test_full_pipeline_offline(tmp_path):
     # --- reports written ------------------------------------------------------
     assert result["json_path"]
     assert result["md_path"]
+    queue_log_path = Path(result["meta"]["queue_log_path"])
+    assert queue_log_path.parent == Path(result["json_path"]).parent
+    assert queue_log_path.exists()
+    queue_events = [
+        json.loads(line)["event"]
+        for line in queue_log_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "init" in queue_events
+    assert "visit_start" in queue_events
+    assert queue_events[-1] == "done"
+
+    report_payload = json.loads(Path(result["json_path"]).read_text(encoding="utf-8"))
+    assert report_payload["meta"]["queue_log_path"] == str(queue_log_path)
+    assert "Queue log" in Path(result["md_path"]).read_text(encoding="utf-8")

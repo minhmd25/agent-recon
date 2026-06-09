@@ -97,6 +97,8 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
         lines.append(f"- **Output dir:** {_md_escape(meta.get('output_dir'))}")
     if meta.get("log_path"):
         lines.append(f"- **Log:** {_md_escape(meta.get('log_path'))}")
+    if meta.get("queue_log_path"):
+        lines.append(f"- **Queue log:** {_md_escape(meta.get('queue_log_path'))}")
     if meta.get("error_type") or meta.get("error"):
         lines.append(
             "- **Error:** "

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from recon_agent.browser.spa_nav import QUEUE_LOG_NAME
 from recon_agent.config import LLMConfig, ReconConfig
 from recon_agent.logsetup import setup_logging
 from recon_agent.orchestrator import ReconOrchestrator
@@ -50,10 +51,12 @@ async def test_failed_run_writes_partial_report_and_log(tmp_path):
     report_json = run_dir / "report.json"
     report_md = run_dir / "report.md"
     log_file = run_dir / "recon.log"
+    queue_log = run_dir / QUEUE_LOG_NAME
 
     assert report_json.exists()
     assert report_md.exists()
     assert log_file.exists()
+    assert queue_log.exists()
 
     payload = json.loads(report_json.read_text(encoding="utf-8"))
     assert payload["meta"]["run_status"] == "failed"
@@ -62,14 +65,17 @@ async def test_failed_run_writes_partial_report_and_log(tmp_path):
     assert payload["meta"]["current_phase"] == "phase 1 passive"
     assert payload["meta"]["output_dir"] == str(run_dir)
     assert payload["meta"]["log_path"] == str(run_dir / "recon.log")
+    assert payload["meta"]["queue_log_path"] == str(queue_log)
     assert payload["meta"]["error_type"] == "RuntimeError"
     assert "synthetic phase failure" in payload["meta"]["error"]
     assert payload["stats"]["api_count"] == 1
+    assert json.loads(queue_log.read_text(encoding="utf-8").splitlines()[0])["event"] == "created"
 
     md = report_md.read_text(encoding="utf-8")
     assert "**Status:** failed" in md
     assert "synthetic phase failure" in md
     assert "recon.log" in md
+    assert QUEUE_LOG_NAME in md
 
     log_text = log_file.read_text(encoding="utf-8")
     assert "RuntimeError: synthetic phase failure" in log_text
@@ -85,6 +91,7 @@ async def test_stop_after_phase_marks_report_as_stopped(tmp_path):
     assert Path(result["json_path"]).parent.parent == tmp_path
     assert Path(result["json_path"]).name == "report.json"
     assert result["meta"]["output_dir"] == str(Path(result["json_path"]).parent)
+    assert Path(result["meta"]["queue_log_path"]).exists()
     assert result["meta"]["run_status"] == "stopped"
     assert result["meta"]["partial"] is True
     assert result["meta"]["completed"] is False

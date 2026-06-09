@@ -15,8 +15,9 @@ only ever touched in Phase 3 (and on-demand form fills during Phase 2 via the ho
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-from datetime import UTC
+from datetime import UTC, datetime
 from urllib.parse import urljoin
 
 from .agent.auth_classifier import classify_auth
@@ -27,7 +28,7 @@ from .agent.gating import classify_side_effect
 from .agent.js_extractor import llm_extract_endpoints, regex_extract_endpoints
 from .browser.auth import perform_login
 from .browser.engine import PlaywrightEngine
-from .browser.spa_nav import SpaNavigator
+from .browser.spa_nav import QUEUE_LOG_NAME, SpaNavigator
 from .config import ReconConfig
 from .logsetup import get_logger
 from .report.exporter import write_reports
@@ -75,6 +76,7 @@ class ReconOrchestrator:
         self._post_login_url: str | None = None
 
     async def run(self) -> dict:
+        self._ensure_queue_log_file()
         log.info("recon start: target=%s mode=%s", self.config.target_url,
                  "safe" if self.config.safety.safe_mode else "aggressive")
         try:
@@ -444,6 +446,24 @@ class ReconOrchestrator:
 
     # --- finish / report -----------------------------------------------------
 
+    def _ensure_queue_log_file(self) -> None:
+        """Create the live queue artifact before Phase 2 has anything to write."""
+        path = os.path.join(self.config.output_dir, QUEUE_LOG_NAME)
+        if os.path.exists(path):
+            return
+        record = {
+            "ts": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "event": "created",
+            "phase": self._current_phase,
+            "queue_size": 0,
+            "seen_count": 0,
+            "pages_visited": 0,
+            "pending_preview": [],
+            "detail": "crawl queue will be populated when phase 2 starts",
+        }
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
     def _stop_at(self, phase: int) -> bool:
         return self.config.stop_after_phase is not None and self.config.stop_after_phase <= phase
 
@@ -477,8 +497,6 @@ class ReconOrchestrator:
 
     def _build_meta(self, *, status: str = "completed",
                     error: BaseException | None = None) -> dict:
-        from datetime import datetime
-
         partial = status != "completed"
         meta = {
             "target": self.config.target_url,
@@ -496,6 +514,7 @@ class ReconOrchestrator:
             "llm_calls": self.llm.calls,
             "llm_tokens": self.llm.tokens_used,
             "log_path": os.path.join(self.config.output_dir, "recon.log"),
+            "queue_log_path": os.path.join(self.config.output_dir, QUEUE_LOG_NAME),
         }
         if error is not None:
             meta["error_type"] = type(error).__name__

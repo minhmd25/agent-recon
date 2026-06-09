@@ -17,7 +17,10 @@ are flagged for the LLM (UC4, v1.1); we do not click blindly.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
+from datetime import UTC, datetime
 
 from ..config import ReconConfig
 from ..logsetup import get_logger
@@ -29,6 +32,8 @@ from .collectors import drain_init_calls, drain_routes
 from .dom_extract import extract_interactions, parse_forms
 
 log = get_logger("crawl")
+
+QUEUE_LOG_NAME = "crawl_queue.jsonl"
 
 
 class SpaNavigator:
@@ -51,6 +56,7 @@ class SpaNavigator:
         self._clicked_content_selectors: set[str] = set()
         # Wall-clock deadline for the whole crawl (set in crawl()); None = no cap.
         self._deadline: float | None = None
+        self._queue_log_file = None
 
     @property
     def page(self):
@@ -63,48 +69,233 @@ class SpaNavigator:
         depth 0 alongside base_url, so an authenticated area is explored even
         when it isn't linked from the public entry point.
         """
-        # queue of (path, depth); start with the base route + any seeds.
-        queue: list[tuple[str, int]] = [(base_url, 0)]
-        for s in seeds or []:
-            if s and s != base_url:
-                queue.append((s, 0))
-        seen_targets: set[str] = set()
+        self._open_queue_log()
+        try:
+            # queue of (path, depth); start with the base route + any seeds.
+            queue: list[tuple[str, int]] = []
+            seen_targets: set[str] = set()
+            pending_keys: set[str] = set()
 
-        # Wall-clock budget for the whole crawl phase. This is the backstop that
-        # guarantees termination on a large real app where per-page interaction
-        # would otherwise run effectively forever.
-        max_seconds = self.config.budget.max_seconds
-        self._deadline = (time.monotonic() + max_seconds) if max_seconds else None
+            self._enqueue_queue_target(queue, pending_keys, base_url, 0, source="base")
+            for s in seeds or []:
+                if s and s != base_url:
+                    self._enqueue_queue_target(queue, pending_keys, s, 0, source="seed")
+            self._log_queue_event("init", queue, seen_targets=seen_targets)
 
-        while queue and self._pages_visited < self.config.budget.max_pages:
-            if self._deadline is not None and time.monotonic() >= self._deadline:
-                log.info("crawl: global time budget reached (%.0fs) — stopping with "
-                         "%d pages visited, %d queued", max_seconds,
-                         self._pages_visited, len(queue))
-                break
-            target, depth = queue.pop(0)
-            if depth > self.config.budget.max_depth:
-                continue
-            target_key = self._target_key(target)
-            if target_key in seen_targets:
-                continue
-            seen_targets.add(target_key)
+            # Wall-clock budget for the whole crawl phase. This is the backstop that
+            # guarantees termination on a large real app where per-page interaction
+            # would otherwise run effectively forever.
+            max_seconds = self.config.budget.max_seconds
+            self._deadline = (time.monotonic() + max_seconds) if max_seconds else None
 
-            await self.rate.acquire()
-            log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
-                     self._pages_visited + 1, self.config.budget.max_pages)
-            await self._visit_base(target)
-            self._pages_visited += 1
+            while queue and self._pages_visited < self.config.budget.max_pages:
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    log.info("crawl: global time budget reached (%.0fs) — stopping with "
+                             "%d pages visited, %d queued", max_seconds,
+                             self._pages_visited, len(queue))
+                    self._log_queue_event(
+                        "budget_stop",
+                        queue,
+                        seen_targets=seen_targets,
+                        reason="global_time_budget",
+                        max_seconds=max_seconds,
+                    )
+                    break
+                target, depth = queue.pop(0)
+                pending_keys.discard(self._target_key(target))
+                self._log_queue_event(
+                    "dequeue",
+                    queue,
+                    seen_targets=seen_targets,
+                    target=target,
+                    depth=depth,
+                )
+                if depth > self.config.budget.max_depth:
+                    self._log_queue_event(
+                        "skip_depth",
+                        queue,
+                        seen_targets=seen_targets,
+                        target=target,
+                        depth=depth,
+                        max_depth=self.config.budget.max_depth,
+                    )
+                    continue
+                target_key = self._target_key(target)
+                if target_key in seen_targets:
+                    self._log_queue_event(
+                        "skip_seen",
+                        queue,
+                        seen_targets=seen_targets,
+                        target=target,
+                        depth=depth,
+                        target_key=target_key,
+                    )
+                    continue
+                seen_targets.add(target_key)
 
-            # the actual settled URL is our base state for restore comparisons
-            base_state = self.page.url
+                await self.rate.acquire()
+                log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
+                         self._pages_visited + 1, self.config.budget.max_pages)
+                self._log_queue_event(
+                    "visit_start",
+                    queue,
+                    seen_targets=seen_targets,
+                    target=target,
+                    depth=depth,
+                    target_key=target_key,
+                )
+                await self._visit_base(target)
+                self._pages_visited += 1
 
-            # harvest forms + clickables at this route
-            new_routes = await self._explore_current(base_state, depth)
-            for r in new_routes:
-                full = self._to_navigable(r, base_url)
-                if full and self._target_key(full) not in seen_targets:
-                    queue.append((full, depth + 1))
+                # the actual settled URL is our base state for restore comparisons
+                base_state = self.page.url
+
+                # harvest forms + clickables at this route
+                try:
+                    new_routes = await self._explore_current(base_state, depth)
+                except BaseException as exc:
+                    self._log_queue_event(
+                        "explore_error",
+                        queue,
+                        seen_targets=seen_targets,
+                        target=target,
+                        depth=depth,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    raise
+                self._log_queue_event(
+                    "visit_done",
+                    queue,
+                    seen_targets=seen_targets,
+                    target=target,
+                    depth=depth,
+                    base_state=base_state,
+                    discovered_count=len(new_routes),
+                )
+                for r in new_routes:
+                    full = self._to_navigable(r, base_url)
+                    if not full:
+                        self._log_queue_event(
+                            "enqueue_skip_invalid",
+                            queue,
+                            seen_targets=seen_targets,
+                            href=r,
+                            source="discovered",
+                        )
+                        continue
+                    target_key = self._target_key(full)
+                    if target_key in seen_targets:
+                        self._log_queue_event(
+                            "enqueue_skip_seen",
+                            queue,
+                            seen_targets=seen_targets,
+                            target=full,
+                            depth=depth + 1,
+                            target_key=target_key,
+                            source="discovered",
+                        )
+                        continue
+                    if target_key in pending_keys:
+                        self._log_queue_event(
+                            "enqueue_skip_pending",
+                            queue,
+                            seen_targets=seen_targets,
+                            target=full,
+                            depth=depth + 1,
+                            target_key=target_key,
+                            source="discovered",
+                        )
+                        continue
+                    self._enqueue_queue_target(
+                        queue,
+                        pending_keys,
+                        full,
+                        depth + 1,
+                        source="discovered",
+                        href=r,
+                        seen_targets=seen_targets,
+                    )
+
+            self._log_queue_event(
+                "done",
+                queue,
+                seen_targets=seen_targets,
+                reason="queue_empty" if not queue else "page_budget",
+            )
+        finally:
+            self._close_queue_log()
+
+    @property
+    def queue_log_path(self) -> str:
+        return os.path.join(self.config.output_dir, QUEUE_LOG_NAME)
+
+    def _open_queue_log(self) -> None:
+        if self._queue_log_file is not None:
+            return
+        os.makedirs(self.config.output_dir, exist_ok=True)
+        self._queue_log_file = open(self.queue_log_path, "a", encoding="utf-8", buffering=1)
+
+    def _close_queue_log(self) -> None:
+        if self._queue_log_file is None:
+            return
+        try:
+            self._queue_log_file.close()
+        finally:
+            self._queue_log_file = None
+
+    def _enqueue_queue_target(
+        self,
+        queue: list[tuple[str, int]],
+        pending_keys: set[str],
+        target: str,
+        depth: int,
+        *,
+        source: str,
+        seen_targets: set[str] | None = None,
+        **extra,
+    ) -> None:
+        queue.append((target, depth))
+        pending_keys.add(self._target_key(target))
+        self._log_queue_event(
+            "enqueue",
+            queue,
+            seen_targets=seen_targets or set(),
+            target=target,
+            depth=depth,
+            source=source,
+            target_key=self._target_key(target),
+            **extra,
+        )
+
+    def _log_queue_event(
+        self,
+        event: str,
+        queue: list[tuple[str, int]],
+        *,
+        seen_targets: set[str],
+        **fields,
+    ) -> None:
+        if self._queue_log_file is None:
+            return
+        pending_preview = [
+            {"target": target, "depth": depth}
+            for target, depth in queue[:20]
+        ]
+        record = {
+            "ts": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "event": event,
+            "queue_size": len(queue),
+            "seen_count": len(seen_targets),
+            "pages_visited": self._pages_visited,
+            "pending_preview": pending_preview,
+            **fields,
+        }
+        try:
+            self._queue_log_file.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            self._queue_log_file.flush()
+        except Exception:
+            log.debug("could not write crawl queue event", exc_info=True)
 
     @staticmethod
     def _target_key(target: str) -> str:
