@@ -66,15 +66,36 @@ class AuthConfig(BaseModel):
 
 
 class BudgetConfig(BaseModel):
-    """Convergence limits — NOT safety. Stops infinite loops (crawl traps)."""
+    """Convergence limits — NOT safety. Stops infinite loops (crawl traps).
 
-    max_pages: int = 500
+    On a large real app (e.g. a Moodle admin), a single page can hold dozens of
+    buttons/forms and each interaction waits on the network — so an unbounded
+    crawl never finishes and *looks* like a loop. Two time bounds make it always
+    terminate regardless of how big the surface is:
+      - max_seconds:          global wall-clock budget for the whole crawl phase.
+      - max_seconds_per_page: bound on time spent interacting with one page.
+    Plus max_interactions_per_page caps clicks/forms per page so one dense page
+    can't starve the rest of the crawl.
+    """
+
+    max_pages: int = 300
     max_depth: int = 6
     # Beyond this many distinct sibling values at one path position, treat the
     # segment as a parameter (collapse to {slug}) — kills calendar/faceted traps.
     max_distinct_per_segment: int = 12
     max_llm_calls: int = 200
     max_llm_tokens: int = 500_000
+    # Time budgets (seconds). 0/None => unbounded (not recommended on real apps).
+    max_seconds: float | None = 900.0          # whole crawl phase
+    max_seconds_per_page: float | None = 45.0  # one page's interactions
+    # Hard ceiling on a SINGLE interaction (one click/submit + its follow-up nav).
+    # This is what actually prevents one hung op from blowing the page budget:
+    # the per-page/global deadlines are only checked *between* interactions, so a
+    # single slow navigation (e.g. a goto bounded by nav_timeout_ms) could exceed
+    # them. Wrapping each interaction in this timeout keeps the budget honest.
+    max_seconds_per_interaction: float | None = 20.0
+    # Hard cap on interactions (clicks + form submits) per page.
+    max_interactions_per_page: int = 40
 
 
 class LLMConfig(BaseModel):
@@ -87,7 +108,7 @@ class LLMConfig(BaseModel):
     """
 
     enabled: bool = True              # --no-llm sets this False
-    provider: str = "anthropic"
+    provider: str = "anthropic"       # anthropic | openai | fake
     model: str = "claude-opus-4-8"    # confirm id/pricing via the claude-api skill
     # Custom/relay endpoint. None => the official Anthropic API. Can also be set
     # from the env var named by `base_url_env` (so it picks up ANTHROPIC_BASE_URL).
@@ -96,11 +117,15 @@ class LLMConfig(BaseModel):
     api_key_env: str = "ANTHROPIC_API_KEY"
     # Relays commonly use a bearer token under ANTHROPIC_AUTH_TOKEN. "auto" reads
     # x-api-key from api_key_env, falling back to a bearer token from auth_token_env.
-    auth_style: str = "auto"          # auto | x-api-key | bearer
+    # "none" is for local relays that do not require auth.
+    auth_style: str = "auto"          # auto | x-api-key | bearer | none
     auth_token_env: str = "ANTHROPIC_AUTH_TOKEN"
     max_tokens_per_call: int = 1024
     # Gating heuristic threshold: forms with more fields than this need the LLM.
     form_field_threshold: int = 3
+    # "auto": heuristic first, LLM only for hard forms. "always": call the LLM
+    # for every discovered fillable form and only fall back to heuristics if it fails.
+    form_fill_mode: str = "auto"       # auto | always
 
 
 class ReconConfig(BaseModel):

@@ -160,7 +160,9 @@ async def fill_form(form: FormSpec, client: LLMClient, threshold: int) -> dict[s
     form.filled_by = "heuristic"
 
     # ---- agent pass (only when warranted and possible) ----------------------
-    if client.enabled and gating.needs_agent_for_form(form, threshold):
+    mode = getattr(client.llm_config, "form_fill_mode", "auto")
+    should_use_llm = mode == "always" or gating.needs_agent_for_form(form, threshold)
+    if client.enabled and should_use_llm:
         llm_values = await _llm_fill(form, client)
         if llm_values:
             # Model answers override heuristics for the fields it addressed.

@@ -54,8 +54,12 @@ def build_config(args: argparse.Namespace) -> ReconConfig:
         config.llm.base_url = args.llm_base_url
     if args.llm_model:
         config.llm.model = args.llm_model
+    if args.llm_provider:
+        config.llm.provider = args.llm_provider
     if args.llm_auth:
         config.llm.auth_style = args.llm_auth
+    if args.form_fill_mode:
+        config.llm.form_fill_mode = args.form_fill_mode
 
     # Authenticated recon
     if args.username is not None:
@@ -103,10 +107,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                    help="custom Anthropic-compatible endpoint, e.g. "
                         "http://localhost:20128/v1")
     p.add_argument("--llm-model", default=None,
-                   help="model id for the endpoint, e.g. cc/claude-opus-4-8")
-    p.add_argument("--llm-auth", choices=["auto", "x-api-key", "bearer"],
+                    help="model id for the endpoint, e.g. cc/claude-opus-4-8")
+    p.add_argument("--llm-provider", choices=["anthropic", "openai", "fake"],
+                   default=None, help="LLM API format/provider")
+    p.add_argument("--llm-auth", choices=["auto", "x-api-key", "bearer", "none"],
                    default=None, help="auth style for the LLM endpoint "
                    "(bearer for most relays)")
+    p.add_argument("--form-fill-mode", choices=["auto", "always"], default=None,
+                   help="auto=heuristic first; always=ask LLM for every form")
     # Authenticated recon
     p.add_argument("--username", default=None,
                    help="log in with this username before crawling")
@@ -144,9 +152,12 @@ def main(argv: list[str] | None = None) -> int:
     _probe = LLMClient(config.llm, config.budget)
     llm_status = "off"
     if config.llm.enabled:
-        endpoint = _probe._resolve_base_url() or "api.anthropic.com"
+        default_endpoint = (
+            "api.openai.com" if config.llm.provider == "openai" else "api.anthropic.com"
+        )
+        endpoint = _probe._resolve_base_url() or default_endpoint
         llm_status = (
-            f"on ({config.llm.model} @ {endpoint})"
+            f"on ({config.llm.provider}:{config.llm.model} @ {endpoint})"
             if _probe.enabled
             else "DISABLED (no credential found)"
         )

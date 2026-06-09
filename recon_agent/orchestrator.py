@@ -69,6 +69,7 @@ class ReconOrchestrator:
         self.authenticated = False
         self._current_phase = "init"
         self._finished = False
+        self._attempted_forms: set[str] = set()
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
         self._post_login_url: str | None = None
@@ -220,6 +221,12 @@ class ReconOrchestrator:
 
     async def _handle_form(self, form) -> None:
         """Phase-3 hook fired during crawl: decide + (maybe) submit a form."""
+        form_key = self._form_attempt_key(form)
+        if form_key in self._attempted_forms:
+            log.debug("form skipped (already attempted): %s", form.action)
+            return
+        self._attempted_forms.add(form_key)
+
         form.side_effect = classify_side_effect(form)
 
         # safe-mode: only submit idempotent forms
@@ -257,6 +264,32 @@ class ReconOrchestrator:
         log.info("form submit: %s %s (%d fields, filled_by=%s)",
                  form.method.upper(), form.action, len(values), form.filled_by)
         await self._submit_form(form, values)
+
+    @staticmethod
+    def _form_attempt_key(form) -> str:
+        """Dedupe equivalent form submissions across route aliases.
+
+        Global SPA widgets such as the navbar search box appear on every route
+        with the current page URL as their action. If we include the action, the
+        crawler submits the same widget repeatedly. For single-field forms, the
+        field identity is the useful key; for larger forms, keep the full form key.
+        """
+        if len(form.fields) <= 1:
+            names = ",".join(
+                sorted(
+                    str(
+                        f.get("name")
+                        or f.get("id")
+                        or f.get("selector")
+                        or f.get("placeholder")
+                        or f.get("label")
+                        or ""
+                    )
+                    for f in form.fields
+                )
+            )
+            return f"{form.method.lower()} single-field [{names}]"
+        return form.key()
 
     @staticmethod
     def _is_login_form(form) -> bool:

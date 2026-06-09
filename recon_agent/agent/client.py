@@ -22,9 +22,12 @@ branch stops but the deterministic crawl still produces a full report.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 
 from ..config import BudgetConfig, LLMConfig
 from ..logsetup import get_logger
@@ -71,7 +74,9 @@ class LLMClient:
         """
         if not self.llm_config.enabled:
             return False
-        if self.llm_config.provider == "anthropic":
+        if self.llm_config.provider in {"anthropic", "openai"}:
+            if self.llm_config.auth_style == "none":
+                return True
             return bool(self._resolve_credential()[1])
         return True
 
@@ -85,6 +90,8 @@ class LLMClient:
         api_key = os.environ.get(self.llm_config.api_key_env)
         bearer = os.environ.get(self.llm_config.auth_token_env)
         style = self.llm_config.auth_style
+        if style == "none":
+            return "none", None
         if style == "x-api-key":
             return "x-api-key", api_key
         if style == "bearer":
@@ -134,6 +141,9 @@ class LLMClient:
         if self.llm_config.provider == "anthropic":
             return await self._complete_anthropic(system, user, schema)
 
+        if self.llm_config.provider == "openai":
+            return await self._complete_openai(system, user, schema)
+
         # Unknown provider — treat like disabled (no work, no crash).
         return None
 
@@ -154,7 +164,9 @@ class LLMClient:
             if base_url:
                 kwargs["base_url"] = base_url
             style, token = self._resolve_credential()
-            if style == "bearer":
+            if style == "none":
+                kwargs["api_key"] = "placeholder-unused"
+            elif style == "bearer":
                 # auth_token => Authorization: Bearer <token>. The SDK still
                 # wants a non-empty api_key slot, so give it a placeholder.
                 kwargs["auth_token"] = token
@@ -225,6 +237,73 @@ class LLMClient:
         # Model didn't emit a tool_use block (shouldn't happen when forced).
         log.warning("LLM response did not contain forced tool output")
         return None
+
+    # ---- OpenAI-compatible provider -----------------------------------------
+
+    async def _complete_openai(
+        self, system: str, user: str, schema: dict
+    ) -> dict | None:
+        """Return structured JSON from OpenAI-compatible chat completions.
+
+        Uses `/chat/completions` with `response_format=json_schema` first, then
+        falls back to `response_format=json_object` for relays/models that do not
+        implement strict JSON schema. This intentionally avoids adding another
+        SDK dependency; many local relays only need a plain HTTP request.
+        """
+        base_url = (self._resolve_base_url() or "https://api.openai.com/v1").rstrip("/")
+        style, token = self._resolve_credential()
+        if style != "none" and not token:
+            return None
+
+        prompt = _json_mode_prompt(system, user, schema)
+        payload = {
+            "model": self.llm_config.model,
+            "messages": [
+                {"role": "system", "content": prompt[0]},
+                {"role": "user", "content": prompt[1]},
+            ],
+            "max_tokens": self.llm_config.max_tokens_per_call,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": _TOOL_NAME,
+                    "schema": schema,
+                    "strict": False,
+                },
+            },
+        }
+        result = await self._post_openai_json(base_url, payload, style, token)
+        if result is None:
+            payload["response_format"] = {"type": "json_object"}
+            result = await self._post_openai_json(base_url, payload, style, token)
+        return result
+
+    async def _post_openai_json(
+        self, base_url: str, payload: dict, style: str, token: str
+    ) -> dict | None:
+        try:
+            data = await asyncio.to_thread(
+                _http_post_json,
+                f"{base_url}/chat/completions",
+                payload,
+                style,
+                token or "",
+            )
+        except Exception as exc:
+            log.warning("LLM OpenAI call failed (%s): %s", type(exc).__name__, str(exc)[:200])
+            return None
+
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            self._tokens += int(usage.get("prompt_tokens") or 0) + int(
+                usage.get("completion_tokens") or 0
+            )
+
+        try:
+            content = data["choices"][0]["message"].get("content") or ""
+        except Exception:
+            return None
+        return _parse_json_object(content)
 
 
 # ---- deterministic stub generator (fake provider) ---------------------------
@@ -300,3 +379,73 @@ def _parse_json_object(text: str) -> dict | None:
         if isinstance(data, dict):
             return data
     return None
+
+
+def _json_mode_prompt(system: str, user: str, schema: dict) -> tuple[str, str]:
+    """Prompt pair for providers that return JSON in message text."""
+    schema_text = json.dumps(schema, ensure_ascii=False)
+    sys = (
+        f"{system}\n\n"
+        "You must respond with exactly one valid JSON object and no markdown, "
+        "no comments, no prose. The JSON object must match this JSON Schema:\n"
+        f"{schema_text}"
+    )
+    return sys, user
+
+
+def _http_post_json(url: str, payload: dict, style: str, token: str) -> dict:
+    """Small blocking JSON POST used behind asyncio.to_thread."""
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/json, text/event-stream",
+    }
+    if style == "x-api-key":
+        headers["x-api-key"] = token
+    else:
+        headers["authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            content_type = resp.headers.get("content-type", "")
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+    if "text/event-stream" in content_type:
+        return _parse_openai_sse(raw)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise RuntimeError("OpenAI response was not a JSON object")
+    return data
+
+
+def _parse_openai_sse(raw: str) -> dict:
+    """Parse OpenAI-style SSE chat completions into a single JSON object."""
+    content_parts: list[str] = []
+    usage: dict | None = None
+    model = ""
+    completion_id = ""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        chunk = json.loads(payload)
+        if isinstance(chunk, dict):
+            completion_id = completion_id or str(chunk.get("id") or "")
+            model = model or str(chunk.get("model") or "")
+            usage = chunk.get("usage") or usage
+            for choice in chunk.get("choices", []) or []:
+                delta = choice.get("delta") if isinstance(choice, dict) else None
+                if isinstance(delta, dict) and delta.get("content"):
+                    content_parts.append(str(delta.get("content")))
+    return {
+        "id": completion_id,
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(content_parts)}}],
+        "usage": usage or {},
+    }

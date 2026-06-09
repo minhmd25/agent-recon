@@ -16,6 +16,9 @@ are flagged for the LLM (UC4, v1.1); we do not click blindly.
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 from ..config import ReconConfig
 from ..logsetup import get_logger
 from ..safety.guards import should_skip_interaction
@@ -44,7 +47,10 @@ class SpaNavigator:
         # on_form(form) -> awaitable: called for each discovered form (Phase 3 hook)
         self.on_form = on_form
         self._pages_visited = 0
-        self._clicked_selectors: set[str] = set()
+        self._clicked_nav_selectors: set[str] = set()
+        self._clicked_content_selectors: set[str] = set()
+        # Wall-clock deadline for the whole crawl (set in crawl()); None = no cap.
+        self._deadline: float | None = None
 
     @property
     def page(self):
@@ -64,13 +70,25 @@ class SpaNavigator:
                 queue.append((s, 0))
         seen_targets: set[str] = set()
 
+        # Wall-clock budget for the whole crawl phase. This is the backstop that
+        # guarantees termination on a large real app where per-page interaction
+        # would otherwise run effectively forever.
+        max_seconds = self.config.budget.max_seconds
+        self._deadline = (time.monotonic() + max_seconds) if max_seconds else None
+
         while queue and self._pages_visited < self.config.budget.max_pages:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                log.info("crawl: global time budget reached (%.0fs) — stopping with "
+                         "%d pages visited, %d queued", max_seconds,
+                         self._pages_visited, len(queue))
+                break
             target, depth = queue.pop(0)
             if depth > self.config.budget.max_depth:
                 continue
-            if target in seen_targets:
+            target_key = self._target_key(target)
+            if target_key in seen_targets:
                 continue
-            seen_targets.add(target)
+            seen_targets.add(target_key)
 
             await self.rate.acquire()
             log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
@@ -85,8 +103,33 @@ class SpaNavigator:
             new_routes = await self._explore_current(base_state, depth)
             for r in new_routes:
                 full = self._to_navigable(r, base_url)
-                if full and full not in seen_targets:
+                if full and self._target_key(full) not in seen_targets:
                     queue.append((full, depth + 1))
+
+    @staticmethod
+    def _target_key(target: str) -> str:
+        """Canonical route key for BFS dedupe.
+
+        Treat `#/x` and `http://host/#/x` as the same route, and drop concrete
+        query values from hash routes so repeated searches/chats do not replay the
+        same page-level interactions endlessly.
+        """
+        from urllib.parse import parse_qsl, urlencode, urlparse
+
+        if not target:
+            return ""
+        parsed = urlparse(target)
+        if target.startswith("#"):
+            frag = target[1:]
+        elif parsed.fragment:
+            frag = parsed.fragment
+        else:
+            return target.rstrip("/")
+        if "?" in frag:
+            path, query = frag.split("?", 1)
+            keys = [(k, "") for k, _ in parse_qsl(query, keep_blank_values=True)]
+            frag = path + ("?" + urlencode(keys) if keys else "")
+        return "#" + (frag if frag.startswith("/") else "/" + frag)
 
     async def _visit_base(self, url: str) -> None:
         """Navigate to a route, handling the three SPA cases correctly.
@@ -134,6 +177,21 @@ class SpaNavigator:
         await self._dismiss_blocking_overlays()
         raw = await extract_interactions(self.page)
 
+        # Per-page budgets: a dense page (dozens of widgets) must not starve the
+        # rest of the crawl. Bound both wall-clock and interaction count, and
+        # respect the global deadline.
+        per_page = self.config.budget.max_seconds_per_page
+        page_deadline = (time.monotonic() + per_page) if per_page else None
+        max_interactions = self.config.budget.max_interactions_per_page
+        interactions = 0
+
+        def _page_budget_left() -> bool:
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                return False
+            if page_deadline is not None and time.monotonic() >= page_deadline:
+                return False
+            return interactions < max_interactions
+
         # 1. drain SPA route changes + init-script calls BEFORE any interaction,
         #    so we attribute them to this clean base state.
         await drain_init_calls(self.page, self.store, self.engine.scope)
@@ -150,16 +208,31 @@ class SpaNavigator:
         for form in parse_forms(raw, action_base=self.page.url):
             stored = self.store.add_form(form)
             if self.on_form is not None:
-                await self.on_form(stored)
-                if not await self._at_base(base_state):
-                    await self._restore(base_state)
+                if not _page_budget_left():
+                    log.debug("page budget reached — skipping remaining forms")
+                    break
+                interactions += 1
+                await self._bounded(
+                    self._handle_form_interaction(stored, base_state),
+                    label=f"form {form.action}",
+                )
 
         # 4. click buttons/role=button to reveal hidden endpoints (aggressive),
         #    skipping logout always and destructive in safe-mode.
         for btn in raw.get("buttons", []):
+            if not _page_budget_left():
+                log.debug("page budget reached (%ss / %d interactions) — "
+                          "skipping remaining buttons", per_page or 0, max_interactions)
+                break
             text = (btn.get("text") or "") + " " + (btn.get("aria") or "")
             selector = btn.get("selector")
-            if not selector or selector in self._clicked_selectors:
+            location = (btn.get("location") or "content").lower()
+            if not selector:
+                continue
+            if location == "nav":
+                if selector in self._clicked_nav_selectors:
+                    continue
+            elif selector in self._clicked_content_selectors:
                 continue
             skip, reason = should_skip_interaction(text, self.config.safety.safe_mode)
             if skip:
@@ -168,17 +241,90 @@ class SpaNavigator:
                               performed=False, reason=reason)
                 )
                 continue
-            self._clicked_selectors.add(selector)
-            await self._safe_click(selector, text.strip())
-            # a click may push a route or fire calls — collect, then restore.
+            if location == "nav":
+                self._clicked_nav_selectors.add(selector)
+            else:
+                self._clicked_content_selectors.add(selector)
+            interactions += 1
+            await self._bounded(
+                self._click_interaction(selector, text.strip(), base_state, discovered),
+                label=f"click {selector}",
+            )
+
+        return discovered
+
+    async def _handle_form_interaction(self, stored, base_state: str) -> None:
+        """One form interaction: run the hook, then restore base if it navigated."""
+        await self.on_form(stored)
+        if not await self._at_base(base_state):
+            await self._restore(base_state)
+
+    async def _click_interaction(
+        self, selector: str, label: str, base_state: str, discovered: list[str]
+    ) -> None:
+        """One click interaction: click, collect, then restore/close transient UI."""
+        await self._safe_click(selector, label)
+        # a click may push a route or fire calls — collect, then restore.
+        await drain_init_calls(self.page, self.store, self.engine.scope)
+        discovered.extend(await drain_routes(self.page, self.store))
+        if not await self._at_base(base_state):
+            await self._restore(base_state)
+        else:
+            await self._click_visible_options(base_state, discovered)
+            await self._close_transient_ui()
+
+    async def _bounded(self, coro, label: str) -> None:
+        """Run one interaction under a hard timeout so it cannot blow the budget.
+
+        The per-page/global deadlines are only checked *between* interactions; a
+        single slow navigation could otherwise stall indefinitely. Wrapping each
+        interaction in a timeout is what actually keeps the budget honest. On
+        timeout we log and try to bring the page back to a usable base state.
+        """
+        limit = self.config.budget.max_seconds_per_interaction
+        if not limit:
+            await coro
+            return
+        try:
+            await asyncio.wait_for(coro, timeout=limit)
+        except TimeoutError:
+            # asyncio.wait_for raises asyncio.TimeoutError, which IS the builtin
+            # TimeoutError on Python 3.11+ (the project's floor).
+            log.debug("interaction exceeded %ss budget, skipping: %s", limit, label)
+            self.store.log_action(
+                ActionLog(kind="click", target=label, detail="",
+                          performed=False, reason="interaction timeout")
+            )
+
+    async def _click_visible_options(self, base_state: str, discovered: list[str]) -> None:
+        """Click transient dropdown/list options opened by the previous click.
+
+        Many SPA dropdowns render options into a global overlay after clicking a
+        combobox/mat-select. These options are not present in the original DOM
+        snapshot, so do a tiny second pass before closing transient UI.
+        """
+        try:
+            options = await self.page.evaluate(_VISIBLE_OPTIONS_JS)
+        except Exception:
+            return
+        for option in (options or [])[:5]:
+            selector = option.get("selector") or ""
+            label = option.get("label") or ""
+            if not selector:
+                continue
+            skip, reason = should_skip_interaction(label, self.config.safety.safe_mode)
+            if skip:
+                self.store.log_action(
+                    ActionLog(kind="click", target=selector, detail=label,
+                              performed=False, reason=reason)
+                )
+                continue
+            await self._safe_click(selector, label)
             await drain_init_calls(self.page, self.store, self.engine.scope)
             discovered.extend(await drain_routes(self.page, self.store))
             if not await self._at_base(base_state):
                 await self._restore(base_state)
-            else:
-                await self._close_transient_ui()
-
-        return discovered
+                return
 
     async def _dismiss_blocking_overlays(self) -> None:
         """Dismiss cookie banners, welcome dialogs, and similar blocking UI.
@@ -437,5 +583,54 @@ _OVERLAY_DISMISS_JS = r"""
     }
   }
   return null;
+}
+"""
+
+
+_VISIBLE_OPTIONS_JS = r"""
+() => {
+  const cssEscape = (s) =>
+    (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^\w-])/g, "\\$1");
+  const visible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none" || Number(style.opacity) === 0) {
+      return false;
+    }
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+  const generateSelector = (el) => {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id) return "#" + cssEscape(el.id);
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.body) {
+      let part = node.tagName.toLowerCase();
+      if (node.id) {
+        parts.unshift("#" + cssEscape(node.id));
+        break;
+      }
+      const parent = node.parentNode;
+      if (parent) {
+        const siblings = Array.prototype.filter.call(parent.children, (c) => c.tagName === node.tagName);
+        if (siblings.length > 1) part += ":nth-of-type(" + (siblings.indexOf(node) + 1) + ")";
+      }
+      parts.unshift(part);
+      node = parent;
+    }
+    return parts.join(" > ");
+  };
+  const selector = "mat-option, [role=option], mat-list-option, [role=menuitem]";
+  return Array.from(document.querySelectorAll(selector))
+    .filter(visible)
+    .map((el) => ({
+      selector: generateSelector(el),
+      label: (el.innerText || el.textContent || el.getAttribute("aria-label") || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200)
+    }))
+    .filter((item) => item.selector && item.label);
 }
 """
