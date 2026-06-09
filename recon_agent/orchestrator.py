@@ -305,10 +305,20 @@ class ReconOrchestrator:
         flows, so their field signature is the useful crawl unit; for mutating
         multi-field forms, keep the full form key.
         """
+        if str(form.method).lower() == "get" and len(form.fields) <= 1:
+            return f"get {ReconOrchestrator._form_action_template(form.action)}"
         if len(form.fields) <= 1 or str(form.method).lower() == "get":
             names = ReconOrchestrator._form_field_signature(form)
             return f"{form.method.lower()} fields [{names}]"
         return form.key()
+
+    @staticmethod
+    def _form_action_template(action: str) -> str:
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        parts = urlsplit(action or "")
+        query = urlencode([(k, "") for k, _ in parse_qsl(parts.query, keep_blank_values=True)])
+        return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), query, ""))
 
     @staticmethod
     def _form_field_signature(form) -> str:

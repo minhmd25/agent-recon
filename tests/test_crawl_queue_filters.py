@@ -100,3 +100,34 @@ def test_form_guard_skips_destructive_and_overlarge_forms():
     assert ReconOrchestrator._form_attempt_key(read_filter_a) == (
         ReconOrchestrator._form_attempt_key(read_filter_b)
     )
+
+
+class TestClickDedup:
+    """Nav-button dedup must survive per-render id churn (Moodle/YUI)."""
+
+    def test_volatile_ids_collapse_to_same_key(self):
+        # same notification bell on two pages -> different ids, same label
+        a = {"text": "", "aria": "Hiển thị thông báo", "location": "nav",
+             "selector": "#drop-down-6a2809e7af8426a2809e778be817"}
+        b = {"text": "", "aria": "Hiển thị thông báo", "location": "nav",
+             "selector": "#drop-down-6a280a0d8cdf16a280a0ae3edd12"}
+        assert SpaNavigator._click_dedup_key(a) == SpaNavigator._click_dedup_key(b)
+
+    def test_label_distinguishes_distinct_controls(self):
+        a = {"text": "Lưu layout", "location": "content", "selector": "#gridstack_save"}
+        b = {"text": "Dùng dashboard mặc định", "location": "content",
+             "selector": "#gridstack_reset"}
+        assert SpaNavigator._click_dedup_key(a) != SpaNavigator._click_dedup_key(b)
+
+    def test_normalize_selector_strips_hash_and_numeric_suffix(self):
+        ns = SpaNavigator._normalize_selector
+        assert ns("#action-menu-toggle-3") == ns("#action-menu-toggle-1")
+        assert ns("#drop-down-6a2809e7af8426a2809e778be817") == ns(
+            "#drop-down-6a280a0d8cdf16a280a0ae3edd12"
+        )
+
+    def test_unlabelled_nav_and_content_stay_distinct(self):
+        # no label -> fall back to selector, and location keeps nav vs content apart
+        nav = {"text": "", "location": "nav", "selector": "#x-12ab34cd56ef"}
+        content = {"text": "", "location": "content", "selector": "#x-99ff88ee77dd"}
+        assert SpaNavigator._click_dedup_key(nav) != SpaNavigator._click_dedup_key(content)

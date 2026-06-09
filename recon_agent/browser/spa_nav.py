@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from datetime import UTC, datetime
 
@@ -501,10 +502,26 @@ class SpaNavigator:
             location = (btn.get("location") or "content").lower()
             if not selector:
                 continue
+            # Nav-button dedup must survive per-render id churn: Moodle (and many
+            # SPAs) regenerate element ids on every page load (#drop-down-<hash>,
+            # #action-menu-toggle-N), so a raw-selector set re-clicks the same
+            # global widget (notification bell, message drawer, user menu) on
+            # every page — each click costs a nav + restore, often a timeout.
+            # Key nav widgets by their STABLE identity (label + normalized
+            # selector) so each is clicked once for the whole crawl.
+            click_key = self._click_dedup_key(btn)
             if location == "nav":
-                if selector in self._clicked_nav_selectors:
+                # A nav toggle with no label/aria is page chrome (a menu opener),
+                # not an endpoint-revealing control — skip it outright.
+                if not text.strip():
+                    self.store.log_action(
+                        ActionLog(kind="click", target=selector, detail="",
+                                  performed=False, reason="nav chrome (no label)")
+                    )
                     continue
-            elif selector in self._clicked_content_selectors:
+                if click_key in self._clicked_nav_selectors:
+                    continue
+            elif click_key in self._clicked_content_selectors:
                 continue
             skip, reason = should_skip_interaction(text, self.config.safety.safe_mode)
             if skip:
@@ -514,9 +531,9 @@ class SpaNavigator:
                 )
                 continue
             if location == "nav":
-                self._clicked_nav_selectors.add(selector)
+                self._clicked_nav_selectors.add(click_key)
             else:
-                self._clicked_content_selectors.add(selector)
+                self._clicked_content_selectors.add(click_key)
             interactions += 1
             await self._bounded(
                 self._click_interaction(selector, text.strip(), base_state, discovered),
@@ -756,6 +773,43 @@ class SpaNavigator:
     def _queue_attrs(attrs: dict) -> dict:
         keep = ("id", "class", "title", "aria-label", "role")
         return {k: str(attrs[k])[:200] for k in keep if attrs.get(k)}
+
+    # Per-render id churn: Moodle/YUI mint fresh ids every page load, e.g.
+    # `drop-down-6a2809e7af8426a2809e778be817`, `action-menu-toggle-3`,
+    # `yui_3_18_1_1_...`. Collapse the volatile tail so the same logical control
+    # maps to one stable key across pages.
+    _VOLATILE_ID_RE = re.compile(
+        r"("
+        r"-?[0-9a-f]{12,}"           # long hex blobs (the dominant Moodle pattern)
+        r"|yui_[0-9_]+"             # YUI auto ids
+        r"|-\d+(?=$|[\s>.:#\[])"     # trailing numeric suffixes like -3, -1
+        r")",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _normalize_selector(cls, selector: str) -> str:
+        """Strip per-render volatile ids so the same control keys consistently."""
+        if not selector:
+            return ""
+        return cls._VOLATILE_ID_RE.sub("#", selector)
+
+    @classmethod
+    def _click_dedup_key(cls, btn: dict) -> str:
+        """Stable identity for a clickable, robust to per-render id churn.
+
+        Prefer the human-facing label (text+aria) since global widgets keep their
+        label even as ids change; fall back to a selector with volatile ids
+        normalized away. Location is folded in so an identically-labelled nav vs
+        content control stay distinct.
+        """
+        text = " ".join(
+            (str(btn.get("text") or "") + " " + str(btn.get("aria") or "")).split()
+        ).lower()
+        location = str(btn.get("location") or "content").lower()
+        if text:
+            return f"{location}|label:{text}"
+        return f"{location}|sel:{cls._normalize_selector(str(btn.get('selector') or ''))}"
 
     @staticmethod
     def _link_priority(link: dict) -> tuple[int, int, str]:

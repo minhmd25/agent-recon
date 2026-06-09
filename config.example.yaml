@@ -8,7 +8,7 @@ target_url: "https://elearning-ptscmc.vnresource.net/"
 
 headless: false            # set false to watch the browser
 nav_timeout_ms: 60000      # this target can be slow during login/navigation
-networkidle_ms: 1000       # quiet window before a route is "settled"
+networkidle_ms: 600        # Moodle long-polls => networkidle always times out; keep the wait short
 # output_dir: "./recon_output"  # each run writes to ./recon_output/YYYYMMDD_HHMMSS/
 # stop_after_phase: null    # 0=boot 1=passive 2=crawl 3=agent (for debugging)
 
@@ -18,26 +18,26 @@ scope:
   respect_robots: false     # experimental: ignore robots by default
 
 safety:
-  safe_mode: false          # true => destructive deny-list + idempotent-only forms
+  safe_mode: true          # true => destructive deny-list + idempotent-only forms
   # rate_limit_rps: null    # e.g. 5 to throttle; null = no throttle
   submit_mutating_forms: true   # aggressive default
   require_auth: false
 
 budget:                     # convergence limits (NOT safety) — keep these
   max_pages: 300
-  max_depth: 6
+  max_depth: 4                   # depth-2 already fans out to ~270 links; deeper adds little
   max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
   max_llm_calls: 200
   max_llm_tokens: 500000
   # Time bounds — these guarantee the crawl ENDS on a large real app where a
   # single page holds dozens of widgets. Without them the run looks like a loop.
   max_seconds: 900            # whole crawl phase (0/null = unbounded)
-  max_seconds_per_page: 45    # time spent interacting with one page
-  max_seconds_per_interaction: 20  # one click/submit + its follow-up nav
+  max_seconds_per_page: 30    # time spent interacting with one page
+  max_seconds_per_interaction: 12  # one click/submit + its follow-up nav
   max_interactions_per_page: 40    # clicks + form submits per page
   # Trap defense: many URLs share one template (e.g. ?section=<plugin>, ?id=<n>).
   # Visit at most this many concrete variants per template, then skip the rest.
-  max_variants_per_template: 3
+  max_variants_per_template: 2
 
 # Authenticated recon (optional): log in with a credential before crawling so
 # the tool sees pages/endpoints only available to a logged-in user.
@@ -71,7 +71,7 @@ llm:
   auth_token_env: "ANTHROPIC_AUTH_TOKEN"
   max_tokens_per_call: 1024
   form_field_threshold: 3   # forms with more fields than this -> LLM fill
-  form_fill_mode: "always"  # auto=heuristic first; always=LLM fills every form
+  form_fill_mode: "auto"    # auto=heuristic first (LLM only when gating says so); always=LLM fills every form
 
   # OpenAI-compatible example:
   # provider: "openai"
