@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 from .config import ReconConfig
@@ -129,12 +130,13 @@ async def _run(config: ReconConfig) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
-    config = build_config(args)
+    config = build_config(args).prepare_output_dir()
 
     # Initialize streaming logs before anything runs.
     from .logsetup import setup_logging
 
-    setup_logging(config.log_level)
+    log_path = os.path.join(config.output_dir, "recon.log")
+    setup_logging(config.log_level, log_path)
 
     # Build a transient client just to report its resolved LLM status/endpoint.
     from .agent.client import LLMClient
@@ -156,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
           f"auth={auth_status} "
           f"llm={llm_status} "
           f"scope={config.scope.hosts if config.scope.enabled else 'OFF'}")
+    print(f"[recon-agent] output={config.output_dir}")
     result = asyncio.run(_run(config))
     stats = result["export"]["stats"]
     meta = result["meta"]
@@ -166,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
           f"{stats['route_count']} routes, {stats['form_count']} forms, "
           f"{stats['action_count']} actions")
     print(f"[recon-agent] reports: {result['json_path']}  {result['md_path']}")
+    print(f"[recon-agent] log: {result['log_path']}")
     print(f"[recon-agent] llm: {meta['llm_calls']} calls, {meta['llm_tokens']} tokens")
     return 0
 

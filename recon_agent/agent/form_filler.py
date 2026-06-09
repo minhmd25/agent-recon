@@ -13,6 +13,10 @@ never carrying a real identity or secret.
 
 from __future__ import annotations
 
+import ast
+import operator
+import re
+
 from ..store.models import FormSpec
 from . import gating
 from .client import LLMClient
@@ -50,22 +54,51 @@ _NAME_HINTS: tuple[tuple[str, str], ...] = (
     ("age", "30"),
     ("user", "testuser"),
     ("name", "Test User"),
+    ("comment", "test feedback"),
+    ("message", "test message"),
+    ("ask", "test"),
 )
+
+_NON_FILL_TYPES = {"hidden", "submit", "button", "reset", "image", "file"}
 
 
 def _field_name(field: dict) -> str:
-    """The usable identifier for a field — prefer name, fall back to id."""
-    return field.get("name") or field.get("id") or ""
+    """The usable identifier for a field — prefer payload names, then selector."""
+    return (
+        field.get("name")
+        or field.get("id")
+        or field.get("selector")
+        or field.get("placeholder")
+        or field.get("label")
+        or ""
+    )
+
+
+def _is_fillable_field(field: dict) -> bool:
+    """True for controls we can fill without special external state."""
+    if bool(field.get("disabled")):
+        return False
+    ftype = (field.get("type") or "").lower()
+    return ftype not in _NON_FILL_TYPES
 
 
 def _heuristic_value(field: dict) -> str:
     """Best-effort deterministic value for a single field (zero tokens)."""
     tag = (field.get("tag") or "").lower()
     ftype = (field.get("type") or "").lower()
+    role = (field.get("role") or "").lower()
+    primary_haystack = " ".join(
+        str(field.get(k, ""))
+        for k in ("name", "id", "placeholder", "label")
+    ).lower()
+    context_haystack = " ".join(
+        str(field.get(k, ""))
+        for k in ("name", "id", "placeholder", "label", "context")
+    ).lower()
 
     # <select> / radio-like: pick the first declared option if any.
     options = field.get("options")
-    if tag == "select" or options:
+    if tag == "select" or tag == "mat-select" or role == "combobox" or options:
         if options:
             first = options[0]
             # options may be plain strings or {value/label} dicts.
@@ -78,17 +111,18 @@ def _heuristic_value(field: dict) -> str:
     if ftype == "checkbox":
         return "on"
 
-    # Direct type match wins first.
+    captcha_answer = _simple_math_captcha_answer(context_haystack)
+    if captcha_answer is not None:
+        return captcha_answer
+
+    # Sniff the semantic metadata before generic type defaults. Many SPA
+    # controls expose an email field as type=text but id/label it "email".
+    for needle, value in _NAME_HINTS:
+        if needle in primary_haystack:
+            return value
+
     if ftype in _TYPE_DEFAULTS:
         return _TYPE_DEFAULTS[ftype]
-
-    # Otherwise sniff the name/id/placeholder for a hint.
-    haystack = " ".join(
-        str(field.get(k, "")) for k in ("name", "id", "placeholder")
-    ).lower()
-    for needle, value in _NAME_HINTS:
-        if needle in haystack:
-            return value
 
     # textarea / unknown text input -> generic filler.
     if tag == "textarea":
@@ -111,6 +145,8 @@ async def fill_form(form: FormSpec, client: LLMClient, threshold: int) -> dict[s
     # ---- heuristic pass (every named field) ---------------------------------
     values: dict[str, str] = {}
     for field in form.fields:
+        if not _is_fillable_field(field):
+            continue
         name = _field_name(field)
         if not name:
             continue
@@ -141,6 +177,8 @@ async def _llm_fill(form: FormSpec, client: LLMClient) -> dict[str, str] | None:
     # Compact, structured description of the form — never raw DOM (plan §0.4).
     field_lines = []
     for field in form.fields:
+        if not _is_fillable_field(field):
+            continue
         name = _field_name(field)
         if not name:
             continue
@@ -148,6 +186,8 @@ async def _llm_fill(form: FormSpec, client: LLMClient) -> dict[str, str] | None:
             "name": name,
             "type": field.get("type") or field.get("tag") or "text",
             "placeholder": field.get("placeholder") or "",
+            "label": field.get("label") or "",
+            "context": field.get("context") or "",
             "required": bool(field.get("required")),
         }
         opts = field.get("options")
@@ -187,3 +227,60 @@ async def _llm_fill(form: FormSpec, client: LLMClient) -> dict[str, str] | None:
         return None
     # Coerce to {str: str}; ignore anything the model invented that isn't a field.
     return {str(k): str(v) for k, v in raw.items()}
+
+
+_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def _simple_math_captcha_answer(text: str) -> str | None:
+    """Solve simple text math CAPTCHAs; do not guess image/opaque CAPTCHAs."""
+    lowered = (text or "").lower()
+    if "captcha" not in lowered and "what is" not in lowered:
+        return None
+    what_idx = lowered.find("what is")
+    captcha_idx = lowered.find("captcha")
+    if what_idx >= 0:
+        tail = lowered[what_idx:]
+    elif captcha_idx >= 0:
+        tail = lowered[captcha_idx:]
+    else:
+        tail = lowered
+    normalized = tail.replace("x", "*").replace("\u00d7", "*")
+    for match in re.finditer(r"(\d[\d\s+\-*/().%]{1,40}\d)", normalized):
+        expr = re.sub(r"\s+", "", match.group(1))
+        if not re.fullmatch(r"[\d+\-*/().%]+", expr):
+            continue
+        if not any(op in expr for op in "+-*/%"):
+            continue
+        try:
+            value = _eval_math_expr(expr)
+        except Exception:
+            continue
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        return str(value)
+    return None
+
+
+def _eval_math_expr(expr: str):
+    node = ast.parse(expr, mode="eval").body
+    return _eval_math_node(node)
+
+
+def _eval_math_node(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
+        return _OPS[type(node.op)](_eval_math_node(node.left), _eval_math_node(node.right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
+        return _OPS[type(node.op)](_eval_math_node(node.operand))
+    raise ValueError("unsupported expression")

@@ -4,12 +4,12 @@
 # Experimental mode: full-feature by default. Everything below is OPTIONAL — the
 # only required field is target_url. Uncomment to tighten behavior.
 
-target_url: "https://elearning-ptscmc.vnresource.net/login/index.php?loginredirect=1"
+target_url: "http://localhost:3000/#/"
 
 headless: false            # set false to watch the browser
-# nav_timeout_ms: 15000
-# networkidle_ms: 2000      # quiet window before a route is "settled"
-# output_dir: "./recon_output"
+nav_timeout_ms: 60000      # this target can be slow during login/navigation
+networkidle_ms: 1000       # quiet window before a route is "settled"
+# output_dir: "./recon_output"  # each run writes to ./recon_output/YYYYMMDD_HHMMSS/
 # stop_after_phase: null    # 0=boot 1=passive 2=crawl 3=agent (for debugging)
 
 scope:
@@ -33,7 +33,7 @@ budget:                     # convergence limits (NOT safety) — keep these
 # Authenticated recon (optional): log in with a credential before crawling so
 # the tool sees pages/endpoints only available to a logged-in user.
 auth:
-  enabled: true
+  enabled: false
   username: "admin"
   password: "Vnr@1234"
   # login_url: null         # null => use target_url (the page with the form)
@@ -41,11 +41,14 @@ auth:
   # fails for an unusual form:
   # username_field: "username"
   # password_field: "password"
+  # URL substring that confirms login. For Moodle this is often /my/index.php
+  # or /admin/index.php.
+  #success_url_contains: "/admin/index.php"
 
 llm:
   enabled: true             # false => deterministic crawl only (0 token)
   provider: "anthropic"     # any Anthropic-compatible endpoint (incl. relays)
-  model: "gc/gemini-3-flash-preview"  # for a relay use its id, e.g. "cc/claude-opus-4-8"
+  model: "cc/claude-haiku-4-5-20251001"  # for a relay use its id, e.g. "cc/claude-opus-4-8"
   # Custom endpoint (relay). The model talks to this URL. Leave null to use the
   # official Anthropic API, or set base_url here. base_url_env is the NAME of an
   # env var to read the URL from (NOT the URL itself).

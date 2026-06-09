@@ -22,12 +22,16 @@ branch stops but the deterministic crawl still produces a full report.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 
 from ..config import BudgetConfig, LLMConfig
+from ..logsetup import get_logger
 
 # The structured-output tool is forced; this is its (arbitrary, stable) name.
 _TOOL_NAME = "emit"
+log = get_logger(__name__)
 
 
 class LLMClient:
@@ -190,8 +194,9 @@ class LLMClient:
                 tools=[tool],
                 tool_choice={"type": "tool", "name": _TOOL_NAME},
             )
-        except Exception:
+        except Exception as exc:
             # Network/auth/rate-limit/etc — degrade gracefully to deterministic.
+            log.warning("LLM call failed (%s): %s", type(exc).__name__, str(exc)[:200])
             return None
 
         # Track real token usage (input + output) against the budget.
@@ -209,7 +214,16 @@ class LLMClient:
                     return data
                 return None
 
+        # Some Anthropic-compatible relays accept the tool parameters but return
+        # a normal text block instead of a tool_use block. Preserve the strong
+        # tool path above, but salvage schema-shaped JSON text when available.
+        text_json = _json_from_text_blocks(getattr(response, "content", []) or [])
+        if text_json is not None:
+            log.warning("LLM relay returned text JSON instead of forced tool output")
+            return text_json
+
         # Model didn't emit a tool_use block (shouldn't happen when forced).
+        log.warning("LLM response did not contain forced tool output")
         return None
 
 
@@ -250,3 +264,39 @@ def _stub_value(prop: dict):
         return _stub_from_schema(prop)
     # Unknown/unspecified type — a string is the safest, most common default.
     return "test"
+
+
+def _json_from_text_blocks(blocks) -> dict | None:
+    """Best-effort fallback for relays that return JSON as text."""
+    texts: list[str] = []
+    for block in blocks:
+        text = getattr(block, "text", None)
+        if text is None and isinstance(block, dict):
+            text = block.get("text")
+        if text:
+            texts.append(str(text))
+    if not texts:
+        return None
+    return _parse_json_object("\n".join(texts))
+
+
+def _parse_json_object(text: str) -> dict | None:
+    """Parse a JSON object from plain text or a fenced JSON response."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    candidates = [cleaned]
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.S | re.I)
+    if fence:
+        candidates.insert(0, fence.group(1).strip())
+    if "{" in cleaned and "}" in cleaned:
+        candidates.append(cleaned[cleaned.find("{"): cleaned.rfind("}") + 1])
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None

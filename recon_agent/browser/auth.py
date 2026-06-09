@@ -17,6 +17,8 @@ authenticated session cookies.
 
 from __future__ import annotations
 
+from playwright.async_api import Error as PlaywrightError
+
 from ..config import AuthConfig
 from ..logsetup import get_logger
 
@@ -41,6 +43,18 @@ _USER_SELECTORS = [
 
 class LoginError(Exception):
     """Raised when authentication clearly failed (failure_text matched)."""
+
+
+def _navigation_in_progress(exc: Exception) -> bool:
+    """True when Playwright failed because the submit triggered navigation."""
+    if not isinstance(exc, PlaywrightError):
+        return False
+    text = str(exc).lower()
+    return (
+        "execution context was destroyed" in text
+        or "navigation" in text
+        or "target page, context or browser has been closed" in text
+    )
 
 
 async def _first_present(page, selectors: list[str]) -> str | None:
@@ -73,25 +87,79 @@ async def _detect_fields(page, auth: AuthConfig) -> tuple[str | None, str | None
 
 
 async def _looks_logged_in(page, auth: AuthConfig, before_url: str) -> bool:
-    """Best-effort check that a session was established."""
-    # explicit signals win
-    if auth.failure_text:
+    """Best-effort check that a session was established.
+
+    Prefer configured URL-based checks before DOM queries: on slow apps the page
+    may already have redirected while the DOM is still busy, and querying the old
+    password input can race with navigation.
+    """
+    try:
+        current_url = page.url
+    except Exception:
+        current_url = ""
+
+    if auth.success_url_contains and auth.success_url_contains in current_url:
+        return True
+
+    moved = bool(current_url) and current_url.split("#")[0] != before_url.split("#")[0]
+
+    # explicit body signals win when configured, but body access is best-effort.
+    body = ""
+    if auth.failure_text or auth.success_text:
         try:
-            body = await page.evaluate("() => document.body ? document.body.innerText : ''")
-            if auth.failure_text.lower() in (body or "").lower():
-                return False
-        except Exception:
-            pass
+            body = await page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+        except Exception as exc:
+            log.debug("login: could not read body during verification (%s)", type(exc).__name__)
+            body = ""
+    if auth.failure_text and auth.failure_text.lower() in body.lower():
+        return False
     if auth.success_text:
+        return auth.success_text.lower() in body.lower() or moved
+
+    # Default heuristic: URL changed away from the login page OR the password
+    # field is gone. Treat DOM-query failures as inconclusive, not as a failed
+    # login, because they commonly happen while navigation is settling.
+    if moved:
+        return True
+    try:
+        still_has_pw = await page.query_selector(_PW_SELECTOR) is not None
+        return not still_has_pw
+    except Exception as exc:
+        log.debug("login: password-field check failed during verification (%s)",
+                  type(exc).__name__)
+        return False
+
+
+async def _submit_login_form(page, pw_sel: str) -> bool:
+    """Submit the current login form.
+
+    Some apps navigate immediately after the first successful click. In that
+    case Playwright can raise while its execution context is being destroyed.
+    That is still a submitted form, so return True and let the post-submit
+    verification decide whether the login really worked.
+    """
+    for sel in ("button[type='submit']", "input[type='submit']", "button"):
         try:
-            body = await page.evaluate("() => document.body ? document.body.innerText : ''")
-            return auth.success_text.lower() in (body or "").lower()
-        except Exception:
-            return False
-    # default heuristic: the password field is gone and we navigated away
-    still_has_pw = await page.query_selector(_PW_SELECTOR) is not None
-    moved = page.url.split("#")[0] != before_url.split("#")[0]
-    return (not still_has_pw) or moved
+            btn = await page.query_selector(sel)
+        except Exception as exc:
+            if _navigation_in_progress(exc):
+                return True
+            continue
+        if not btn:
+            continue
+        try:
+            await btn.click()
+            return True
+        except Exception as exc:
+            if _navigation_in_progress(exc):
+                return True
+            continue
+
+    try:
+        await page.press(pw_sel, "Enter")
+        return True
+    except Exception as exc:
+        return _navigation_in_progress(exc)
 
 
 async def perform_login(engine, auth: AuthConfig) -> bool:
@@ -130,26 +198,15 @@ async def perform_login(engine, auth: AuthConfig) -> bool:
         return False
 
     # Submit: prefer an explicit submit button inside the form, else press Enter.
-    submitted = False
-    for sel in ("button[type='submit']", "input[type='submit']", "button"):
-        btn = await page.query_selector(sel)
-        if btn:
-            try:
-                await btn.click()
-                submitted = True
-                break
-            except Exception:
-                continue
-    if not submitted:
-        try:
-            await page.press(pw_sel, "Enter")
-            submitted = True
-        except Exception:
-            pass
+    submitted = await _submit_login_form(page, pw_sel)
     if not submitted:
         log.warning("login: found no way to submit the form")
         return False
 
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=engine.config.nav_timeout_ms)
+    except Exception:
+        pass
     await engine.wait_settled()
 
     ok = await _looks_logged_in(page, auth, before_url)

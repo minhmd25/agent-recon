@@ -131,6 +131,7 @@ class SpaNavigator:
         state, so (a) the landed API URL is not mis-recorded as a UI route and
         (b) the next interaction operates on the correct page, not a stale one.
         """
+        await self._dismiss_blocking_overlays()
         raw = await extract_interactions(self.page)
 
         # 1. drain SPA route changes + init-script calls BEFORE any interaction,
@@ -174,8 +175,96 @@ class SpaNavigator:
             discovered.extend(await drain_routes(self.page, self.store))
             if not await self._at_base(base_state):
                 await self._restore(base_state)
+            else:
+                await self._close_transient_ui()
 
         return discovered
+
+    async def _dismiss_blocking_overlays(self) -> None:
+        """Dismiss cookie banners, welcome dialogs, and similar blocking UI.
+
+        These controls are not recon actions; they are page chrome that can sit
+        above the real app and make every later click time out. Keep this narrow:
+        only visible controls inside overlay-like containers are considered, and
+        only labels that clearly mean dismiss/accept/close are clicked.
+        """
+        attempted: set[tuple[str, str]] = set()
+        for _ in range(6):
+            candidate = await self._find_overlay_dismiss_candidate()
+            if not candidate:
+                return
+            selector = candidate.get("selector") or ""
+            label = candidate.get("label") or ""
+            if not selector:
+                return
+            key = (selector, label)
+            if key in attempted:
+                return
+            attempted.add(key)
+            skip, reason = should_skip_interaction(label, self.config.safety.safe_mode)
+            if skip:
+                self.store.log_action(
+                    ActionLog(kind="click", target=selector, detail=label,
+                              performed=False, reason=reason)
+                )
+                return
+            ok = await self._click_overlay_control(selector, label)
+            if not ok:
+                return
+            await drain_init_calls(self.page, self.store, self.engine.scope)
+            await drain_routes(self.page, self.store)
+
+    async def _find_overlay_dismiss_candidate(self) -> dict | None:
+        try:
+            return await self.page.evaluate(_OVERLAY_DISMISS_JS)
+        except Exception:
+            return None
+
+    async def _click_overlay_control(self, selector: str, label: str) -> bool:
+        await self.rate.acquire()
+        try:
+            locator = self.page.locator(selector).first
+            await locator.click(timeout=1500)
+            await self._wait_overlay_control_hidden(selector)
+            await self.engine.wait_settled()
+            self.store.log_action(
+                ActionLog(kind="click", target=selector, detail=label)
+            )
+            log.info("dismiss overlay: %s", label or selector)
+            return True
+        except Exception:
+            # Some overlay libraries animate or cover their own controls; a DOM
+            # click is acceptable here because this is just clearing page chrome.
+            try:
+                clicked = await self.page.evaluate(
+                    "(sel) => { const el = document.querySelector(sel); "
+                    "if (!el) return false; el.click(); return true; }",
+                    selector,
+                )
+                if clicked:
+                    await self._wait_overlay_control_hidden(selector)
+                    await self.engine.wait_settled()
+                    self.store.log_action(
+                        ActionLog(kind="click", target=selector, detail=label)
+                    )
+                    log.info("dismiss overlay: %s", label or selector)
+                    return True
+            except Exception:
+                pass
+            self.store.log_action(
+                ActionLog(kind="click", target=selector, detail=label,
+                          performed=False, reason="overlay dismiss failed")
+            )
+            return False
+
+    async def _wait_overlay_control_hidden(self, selector: str) -> None:
+        try:
+            await self.page.locator(selector).first.wait_for(state="hidden", timeout=1000)
+        except Exception:
+            try:
+                await self.page.wait_for_timeout(150)
+            except Exception:
+                pass
 
     async def _at_base(self, base_state: str) -> bool:
         """True if the page is still on the base route we are exploring."""
@@ -195,12 +284,28 @@ class SpaNavigator:
             except Exception:
                 pass
 
+    async def _close_transient_ui(self) -> None:
+        """Close menus, drawers, dialogs, and tooltips that did not change URL."""
+        for _ in range(2):
+            try:
+                await self.page.keyboard.press("Escape")
+                await self.page.wait_for_timeout(100)
+            except Exception:
+                break
+        await self._dismiss_blocking_overlays()
+
     async def _safe_click(self, selector: str, label: str) -> None:
         """Click a selector, tolerate failure, record the action."""
         await self.rate.acquire()
         try:
             el = await self.page.query_selector(selector)
             if el is None:
+                return
+            if not await el.is_visible():
+                self.store.log_action(
+                    ActionLog(kind="click", target=selector, detail=label,
+                              performed=False, reason="hidden")
+                )
                 return
             await el.click(timeout=3000)
             await self.engine.wait_settled()
@@ -229,3 +334,108 @@ class SpaNavigator:
             base = urlparse(base_url)
             return f"{base.scheme}://{base.netloc}{href}"
         return None
+
+
+_OVERLAY_DISMISS_JS = r"""
+() => {
+  const cssEscape = (s) =>
+    (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^\w-])/g, "\\$1");
+
+  const visible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none" || Number(style.opacity) === 0) {
+      return false;
+    }
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+
+  const clickableAtCenter = (el) => {
+    const box = el.getBoundingClientRect();
+    const x = Math.min(Math.max(box.left + box.width / 2, 0), window.innerWidth - 1);
+    const y = Math.min(Math.max(box.top + box.height / 2, 0), window.innerHeight - 1);
+    const top = document.elementFromPoint(x, y);
+    return top === el || (top && el.contains(top));
+  };
+
+  const generateSelector = (el) => {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id) return "#" + cssEscape(el.id);
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.body) {
+      let part = node.tagName.toLowerCase();
+      if (node.id) {
+        parts.unshift("#" + cssEscape(node.id));
+        break;
+      }
+      const parent = node.parentNode;
+      if (parent) {
+        const siblings = Array.prototype.filter.call(
+          parent.children,
+          (c) => c.tagName === node.tagName
+        );
+        if (siblings.length > 1) {
+          part += ":nth-of-type(" + (siblings.indexOf(node) + 1) + ")";
+        }
+      }
+      parts.unshift(part);
+      node = parent;
+    }
+    return parts.join(" > ");
+  };
+
+  const overlayGroups = [
+    [
+      "[role=dialog]",
+      "[aria-modal=true]",
+      ".mat-mdc-dialog-container",
+      ".mat-dialog-container",
+      ".modal",
+      ".dialog"
+    ].join(","),
+    [
+      ".cc-window",
+      ".cookie",
+      ".mat-mdc-snack-bar-container",
+      ".snackbar",
+      ".toast",
+      ".cdk-overlay-container"
+    ].join(",")
+  ];
+
+  const controlSelector = [
+    "button",
+    "a[role=button]",
+    "a[aria-label]",
+    "[role=button]",
+    "input[type=button]",
+    "input[type=submit]"
+  ].join(",");
+
+  const positive = /(dismiss|close|accept|agree|got it|okay|ok\b|continue|skip|not now|no thanks|allow|chấp nhận|đồng ý|đóng|bỏ qua|tôi hiểu|me want it)/i;
+  const negative = /(learn|more|info|help|details|privacy|terms|policy|settings|preferences|wait)/i;
+  for (const overlaySelector of overlayGroups) {
+    const overlays = Array.from(document.querySelectorAll(overlaySelector)).filter(visible);
+    for (const overlay of overlays) {
+      const controls = Array.from(overlay.querySelectorAll(controlSelector))
+        .filter((el) => visible(el) && clickableAtCenter(el));
+      for (const el of controls) {
+        const label = [
+          el.innerText || el.textContent || "",
+          el.getAttribute("aria-label") || "",
+          el.getAttribute("title") || "",
+          el.getAttribute("value") || ""
+        ].join(" ").replace(/\s+/g, " ").trim();
+        if (!label || !positive.test(label)) continue;
+        if (negative.test(label) && !/(dismiss|close|accept|agree|ok\b|me want it|chấp nhận|đồng ý|đóng)/i.test(label)) {
+          continue;
+        }
+        return { selector: generateSelector(el), label };
+      }
+    }
+  }
+  return null;
+}
+"""

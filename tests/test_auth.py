@@ -6,7 +6,9 @@ successful login is observable in what the crawl discovers.
 """
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 
+from recon_agent.browser.auth import _submit_login_form
 from recon_agent.config import AuthConfig, LLMConfig, ReconConfig
 from recon_agent.orchestrator import ReconOrchestrator
 from tests.fixtures.server import FixtureServer
@@ -89,3 +91,26 @@ async def test_no_auth_means_no_protected(tmp_path):
     for tmpl, e in eps.items():
         if "/api/v1/secret/" in tmpl:
             assert 200 not in e["status_codes"], "secret API should be 401 when anon"
+
+
+@pytest.mark.asyncio
+async def test_login_submit_navigation_context_destroyed_counts_as_submitted():
+    class _Button:
+        async def click(self):
+            raise PlaywrightError(
+                "Execution context was destroyed, most likely because of a navigation"
+            )
+
+    class _Page:
+        pressed = False
+
+        async def query_selector(self, selector):
+            assert selector == "button[type='submit']"
+            return _Button()
+
+        async def press(self, selector, key):
+            self.pressed = True
+
+    page = _Page()
+    assert await _submit_login_form(page, "input[type='password']") is True
+    assert page.pressed is False

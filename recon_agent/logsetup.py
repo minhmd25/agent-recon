@@ -16,10 +16,13 @@ live narration.
 from __future__ import annotations
 
 import logging
+import os
 import sys
 
 _ROOT = "recon_agent"
 _CONFIGURED = False
+_FILE_HANDLER: logging.FileHandler | None = None
+_FILE_PATH: str | None = None
 
 
 class _CompactFormatter(logging.Formatter):
@@ -28,12 +31,17 @@ class _CompactFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         area = record.name.split(".")[-1]
         ts = self.formatTime(record, "%H:%M:%S")
-        return f"{ts} {record.levelname:<5} [{area:<7}] {record.getMessage()}"
+        message = f"{ts} {record.levelname:<5} [{area:<7}] {record.getMessage()}"
+        if record.exc_info:
+            message += "\n" + self.formatException(record.exc_info)
+        if record.stack_info:
+            message += "\n" + self.formatStack(record.stack_info)
+        return message
 
 
-def setup_logging(level: str = "info") -> None:
+def setup_logging(level: str = "info", log_path: str | None = None) -> None:
     """Configure the recon_agent logger tree once. Idempotent."""
-    global _CONFIGURED
+    global _CONFIGURED, _FILE_HANDLER, _FILE_PATH
     lvl = getattr(logging, str(level).upper(), logging.INFO)
     logger = logging.getLogger(_ROOT)
     logger.setLevel(lvl)
@@ -46,6 +54,24 @@ def setup_logging(level: str = "info") -> None:
     else:
         for h in logger.handlers:
             h.setLevel(lvl)
+
+    if log_path:
+        resolved = os.path.abspath(log_path)
+        if _FILE_HANDLER is not None and _FILE_PATH != resolved:
+            logger.removeHandler(_FILE_HANDLER)
+            try:
+                _FILE_HANDLER.close()
+            except Exception:
+                pass
+            _FILE_HANDLER = None
+            _FILE_PATH = None
+        if _FILE_HANDLER is None:
+            os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
+            _FILE_HANDLER = logging.FileHandler(resolved, mode="w", encoding="utf-8")
+            _FILE_HANDLER.setFormatter(_CompactFormatter())
+            logger.addHandler(_FILE_HANDLER)
+            _FILE_PATH = resolved
+        _FILE_HANDLER.setLevel(lvl)
 
 
 def get_logger(name: str) -> logging.Logger:

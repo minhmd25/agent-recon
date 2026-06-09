@@ -83,12 +83,18 @@ class FormSpec:
     # each field dict: {tag,type,name,id,placeholder,required,options?}
     side_effect: str = SIDE_EFFECT_UNKNOWN
     ui_selector: str = ""             # stable selector to locate the form
+    submit_selector: str = ""         # explicit submit control for virtual forms
     submitted: bool = False           # did we actually submit it?
     skip_reason: str | None = None    # why we did NOT submit (if applicable)
     filled_by: str = "none"           # none | heuristic | llm
 
     def key(self) -> str:
-        names = ",".join(sorted(f.get("name", "") for f in self.fields))
+        names = ",".join(
+            sorted(
+                (f.get("name") or f.get("id") or f.get("selector") or "")
+                for f in self.fields
+            )
+        )
         return f"{self.method.lower()} {self.action} [{names}]"
 
 

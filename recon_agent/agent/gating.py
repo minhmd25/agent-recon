@@ -24,6 +24,7 @@ from ..store.models import (
 # file upload, contact). Substring match against the lowercased field name/type.
 _SENSITIVE_TYPES = {"password", "file", "email"}
 _SENSITIVE_NAME_HINTS = ("password", "passwd", "pwd", "email", "e-mail", "file", "upload")
+_NON_USER_TYPES = {"hidden", "submit", "button", "reset", "image"}
 
 # Input types we can fill with a deterministic heuristic value (no LLM needed).
 # Mirrors the value table in form_filler.py (CONTRACTS agent/form_filler.py).
@@ -41,7 +42,21 @@ def _field_type(field: dict) -> str:
 
 def _field_name(field: dict) -> str:
     """Lowercased field name (may be empty for unnamed inputs)."""
-    return (field.get("name") or "").strip().lower()
+    return (
+        field.get("name")
+        or field.get("id")
+        or field.get("selector")
+        or field.get("placeholder")
+        or field.get("label")
+        or ""
+    ).strip().lower()
+
+
+def _is_user_field(field: dict) -> bool:
+    """True for fields a crawler can reasonably fill like a user."""
+    if bool(field.get("disabled")):
+        return False
+    return _field_type(field) not in _NON_USER_TYPES
 
 
 def _is_sensitive(field: dict) -> bool:
@@ -65,7 +80,8 @@ def classify_side_effect(form: FormSpec) -> str:
     in place; this resolves it to a concrete class.
     """
     method = (form.method or "").strip().lower()
-    if method == "get" and not any(_is_sensitive(f) for f in form.fields):
+    fields = [f for f in form.fields if _is_user_field(f)]
+    if method == "get" and not any(_is_sensitive(f) for f in fields):
         return SIDE_EFFECT_IDEMPOTENT
     return SIDE_EFFECT_MUTATING
 
@@ -132,7 +148,7 @@ def needs_agent_for_form(form: FormSpec, threshold: int) -> bool:
     if classify_side_effect(form) == SIDE_EFFECT_IDEMPOTENT:
         return False
 
-    fields = form.fields
+    fields = [f for f in form.fields if _is_user_field(f)]
 
     # Trivial forms: at most two simple, named inputs. Pure heuristic territory.
     if len(fields) <= 2 and all(_is_simple_fillable(f) for f in fields):

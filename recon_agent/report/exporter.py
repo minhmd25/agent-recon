@@ -90,6 +90,18 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
     # scope may be a list of hosts, a single string, or absent.
     lines.append(f"- **Scope:** {_fmt_list(meta.get('scope'))}")
     lines.append(f"- **Mode:** {_md_escape(meta.get('mode'))}")
+    lines.append(f"- **Status:** {_md_escape(meta.get('run_status', 'completed'))}")
+    if meta.get("current_phase"):
+        lines.append(f"- **Current phase:** {_md_escape(meta.get('current_phase'))}")
+    if meta.get("output_dir"):
+        lines.append(f"- **Output dir:** {_md_escape(meta.get('output_dir'))}")
+    if meta.get("log_path"):
+        lines.append(f"- **Log:** {_md_escape(meta.get('log_path'))}")
+    if meta.get("error_type") or meta.get("error"):
+        lines.append(
+            "- **Error:** "
+            f"{_md_escape(meta.get('error_type'))}: {_md_escape(meta.get('error'))}"
+        )
     lines.append(f"- **Timestamp:** {_md_escape(meta.get('timestamp'))}")
     lines.append(
         "- **LLM usage:** "

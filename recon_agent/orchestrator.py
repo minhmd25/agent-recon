@@ -14,6 +14,8 @@ only ever touched in Phase 3 (and on-demand form fills during Phase 2 via the ho
 
 from __future__ import annotations
 
+import asyncio
+import os
 from datetime import UTC
 from urllib.parse import urljoin
 
@@ -56,7 +58,7 @@ log = get_logger(__name__)
 
 class ReconOrchestrator:
     def __init__(self, config: ReconConfig):
-        self.config = config.finalize()
+        self.config = config.finalize().prepare_output_dir()
         self.store = EndpointStore(
             max_distinct_per_segment=self.config.budget.max_distinct_per_segment
         )
@@ -65,6 +67,8 @@ class ReconOrchestrator:
         self.llm = LLMClient(self.config.llm, self.config.budget)
         self.engine = PlaywrightEngine(self.config, self.store, self.scope)
         self.authenticated = False
+        self._current_phase = "init"
+        self._finished = False
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
         self._post_login_url: str | None = None
@@ -72,20 +76,36 @@ class ReconOrchestrator:
     async def run(self) -> dict:
         log.info("recon start: target=%s mode=%s", self.config.target_url,
                  "safe" if self.config.safety.safe_mode else "aggressive")
-        await self._phase0_boot()
-        if self._stop_at(0):
-            return await self._finish()
+        try:
+            self._current_phase = "phase 0 boot"
+            await self._phase0_boot()
+            if self._stop_at(0):
+                return await self._finish(status="stopped")
 
-        await self._phase1_passive()
-        if self._stop_at(1):
-            return await self._finish()
+            self._current_phase = "phase 1 passive"
+            await self._phase1_passive()
+            if self._stop_at(1):
+                return await self._finish(status="stopped")
 
-        await self._phase2_crawl()
-        if self._stop_at(2):
-            return await self._finish()
+            self._current_phase = "phase 2 crawl"
+            await self._phase2_crawl()
+            if self._stop_at(2):
+                return await self._finish(status="stopped")
 
-        await self._phase3_agent()
-        return await self._finish()
+            self._current_phase = "phase 3 agent"
+            await self._phase3_agent()
+            return await self._finish(status="completed")
+        except BaseException as exc:
+            status = "interrupted" if _is_interruption(exc) else "failed"
+            _clear_current_task_cancellation(exc)
+            if status == "interrupted":
+                log.warning("recon interrupted during %s; writing partial report",
+                            self._current_phase, exc_info=exc)
+            else:
+                log.exception("recon failed during %s; writing partial report",
+                              self._current_phase)
+            await self._finish_after_failure(status, exc)
+            raise
 
     # --- Phase 0 -------------------------------------------------------------
 
@@ -102,9 +122,8 @@ class ReconOrchestrator:
                     landing = self.engine.page.url
                     if self.scope.in_scope(landing):
                         self._post_login_url = landing
-            except Exception as exc:
-                log.error("phase 0: login error (%s) — continuing unauthenticated",
-                          type(exc).__name__)
+            except Exception:
+                log.exception("phase 0: login error — continuing unauthenticated")
                 self.authenticated = False
             self.store.log_action(
                 ActionLog(
@@ -231,6 +250,10 @@ class ReconOrchestrator:
 
         # fill (heuristic + LLM if gating says so)
         values = await fill_form(form, self.llm, self.config.llm.form_field_threshold)
+        if not values:
+            form.skip_reason = "no fillable fields"
+            log.debug("form skipped (no fillable fields): %s", form.action)
+            return
         log.info("form submit: %s %s (%d fields, filled_by=%s)",
                  form.method.upper(), form.action, len(values), form.filled_by)
         await self._submit_form(form, values)
@@ -246,21 +269,13 @@ class ReconOrchestrator:
         page = self.engine.page
         await self.rate.acquire()
         try:
-            # locate the form by selector if available, else by index
-            for name, value in values.items():
-                sel = f'{form.ui_selector} [name="{name}"]' if form.ui_selector else f'[name="{name}"]'
-                try:
-                    el = await page.query_selector(sel)
-                    if el:
-                        await el.fill(str(value))
-                except Exception:
+            for field in form.fields:
+                key = self._field_key(field)
+                if not key or key not in values or not self._is_fillable_field(field):
                     continue
+                await self._fill_field(page, form, field, values[key])
             # submit
-            submit_sel = (
-                f'{form.ui_selector} [type="submit"]'
-                if form.ui_selector
-                else '[type="submit"]'
-            )
+            submit_sel = self._submit_selector(form)
             btn = await page.query_selector(submit_sel)
             if btn:
                 await btn.click(timeout=3000)
@@ -277,6 +292,89 @@ class ReconOrchestrator:
                 ActionLog(kind="submit", target=form.key(), detail=form.action,
                           performed=False, reason=form.skip_reason)
             )
+
+    @staticmethod
+    def _field_key(field: dict) -> str:
+        return str(
+            field.get("name")
+            or field.get("id")
+            or field.get("selector")
+            or field.get("placeholder")
+            or field.get("label")
+            or ""
+        )
+
+    @staticmethod
+    def _is_fillable_field(field: dict) -> bool:
+        ftype = str(field.get("type", "")).lower()
+        return ftype not in {"hidden", "submit", "button", "reset", "image", "file"} and (
+            not bool(field.get("disabled"))
+        )
+
+    async def _fill_field(self, page, form, field: dict, value: object) -> None:
+        el = None
+        for selector in self._field_selectors(form, field):
+            try:
+                el = await page.query_selector(selector)
+            except Exception:
+                el = None
+            if el:
+                break
+        if not el:
+            return
+
+        ftype = str(field.get("type", "")).lower()
+        tag = str(field.get("tag", "")).lower()
+        role = str(field.get("role", "")).lower()
+        text = str(value)
+        try:
+            if tag == "mat-select" or role == "combobox":
+                await el.click(timeout=3000)
+                await page.wait_for_timeout(150)
+                option = await page.query_selector(
+                    "mat-option:not([disabled]), [role=\"option\"]:not([aria-disabled=\"true\"])"
+                )
+                if option:
+                    await option.click(timeout=3000)
+            elif ftype == "checkbox":
+                if text.lower() in {"", "0", "false", "no", "off"}:
+                    await el.uncheck()
+                else:
+                    await el.check()
+            elif ftype == "radio":
+                await el.check()
+            elif tag == "select":
+                await el.select_option(text)
+            else:
+                await el.fill(text)
+        except Exception:
+            log.debug("could not fill field %s on %s", self._field_key(field), form.action)
+
+    @staticmethod
+    def _field_selectors(form, field: dict) -> list[str]:
+        selectors: list[str] = []
+        if field.get("selector"):
+            selectors.append(str(field["selector"]))
+        prefix = f"{form.ui_selector} " if form.ui_selector else ""
+        name = field.get("name")
+        field_id = field.get("id")
+        if name:
+            selectors.append(f"{prefix}[name={_css_string(str(name))}]")
+        if field_id:
+            selectors.append(f"{prefix}[id={_css_string(str(field_id))}]")
+        return selectors
+
+    @staticmethod
+    def _submit_selector(form) -> str:
+        if getattr(form, "submit_selector", ""):
+            return form.submit_selector
+        if form.ui_selector:
+            return (
+                f"{form.ui_selector} button[type=\"submit\"], "
+                f"{form.ui_selector} input[type=\"submit\"], "
+                f"{form.ui_selector} [role=\"button\"]"
+            )
+        return 'button[type="submit"], input[type="submit"], [role="button"]'
 
     # --- Phase 3: selective agent -------------------------------------------
 
@@ -316,30 +414,77 @@ class ReconOrchestrator:
     def _stop_at(self, phase: int) -> bool:
         return self.config.stop_after_phase is not None and self.config.stop_after_phase <= phase
 
-    async def _finish(self) -> dict:
+    async def _finish(self, *, status: str = "completed",
+                      error: BaseException | None = None) -> dict:
         await self.engine.stop()
-        meta = self._build_meta()
+        meta = self._build_meta(status=status, error=error)
         export = self.store.export()
         json_path, md_path = write_reports(self.store, self.config, meta, self.config.output_dir)
-        log.info("report written: %s", md_path)
+        self._finished = True
+        log.info("%s report written: %s",
+                 "partial" if status != "completed" else "final", md_path)
         return {
             "export": export,
             "meta": meta,
             "json_path": json_path,
             "md_path": md_path,
+            "log_path": meta["log_path"],
         }
 
-    def _build_meta(self) -> dict:
+    async def _finish_after_failure(self, status: str, error: BaseException) -> None:
+        if self._finished:
+            return
+        try:
+            result = await self._finish(status=status, error=error)
+            log.error("partial artifacts written: %s  %s  %s",
+                      result["json_path"], result["md_path"], result["log_path"])
+        except BaseException:
+            log.exception("could not write partial report")
+            await self.engine.stop()
+
+    def _build_meta(self, *, status: str = "completed",
+                    error: BaseException | None = None) -> dict:
         from datetime import datetime
 
-        return {
+        partial = status != "completed"
+        meta = {
             "target": self.config.target_url,
             "scope_hosts": self.config.scope.hosts,
             "mode": "safe" if self.config.safety.safe_mode else "aggressive",
+            "run_status": status,
+            "completed": status == "completed",
+            "partial": partial,
+            "current_phase": self._current_phase,
+            "output_dir": self.config.output_dir,
             "authenticated": self.authenticated,
             "auth_user": self.config.auth.username if self.authenticated else None,
             "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
             "llm_enabled": self.llm.enabled,
             "llm_calls": self.llm.calls,
             "llm_tokens": self.llm.tokens_used,
+            "log_path": os.path.join(self.config.output_dir, "recon.log"),
         }
+        if error is not None:
+            meta["error_type"] = type(error).__name__
+            meta["error"] = str(error)
+        return meta
+
+
+def _is_interruption(exc: BaseException) -> bool:
+    return isinstance(exc, KeyboardInterrupt | asyncio.CancelledError)
+
+
+def _clear_current_task_cancellation(exc: BaseException) -> None:
+    if not isinstance(exc, asyncio.CancelledError):
+        return
+    task = asyncio.current_task()
+    if task is None or not hasattr(task, "uncancel"):
+        return
+    while task.cancelling():
+        task.uncancel()
+
+
+def _css_string(value: str) -> str:
+    import json
+
+    return json.dumps(value)

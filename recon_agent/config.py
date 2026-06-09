@@ -13,6 +13,9 @@ config fails loudly and early.
 
 from __future__ import annotations
 
+import os
+from datetime import datetime
+
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -53,9 +56,11 @@ class AuthConfig(BaseModel):
     # Explicit field selectors/names — left None for auto-detection.
     username_field: str | None = None
     password_field: str | None = None
-    # A substring that, if present in the post-login page, confirms success;
-    # and one that, if present, means we are still logged out. Both optional —
-    # the default check is "the login form is gone and the URL changed".
+    # A substring that, if present in the post-login URL/body, confirms success;
+    # and one that, if present in the body, means we are still logged out. Both
+    # optional — the default check is "URL changed away from login OR the login
+    # form is gone".
+    success_url_contains: str | None = None
     success_text: str | None = None
     failure_text: str | None = None
 
@@ -113,6 +118,7 @@ class ReconConfig(BaseModel):
     nav_timeout_ms: int = 15_000
     networkidle_ms: int = 2_000       # quiet window to consider a route "settled"
     output_dir: str = "./recon_output"
+    output_run_dir: str | None = None
     stop_after_phase: int | None = None   # for testing individual phases
 
     @field_validator("target_url")
@@ -130,6 +136,30 @@ class ReconConfig(BaseModel):
             host = urlparse(self.target_url).netloc
             if host:
                 self.scope.hosts = [host]
+        return self
+
+    def prepare_output_dir(self) -> ReconConfig:
+        """Create a unique timestamped output folder for this run.
+
+        `output_dir` is treated as the base directory configured by the user.
+        Once prepared, `output_dir` points at the concrete run directory so the
+        rest of the pipeline can keep writing report.json/report.md/recon.log
+        without knowing about the base/run split.
+        """
+        if self.output_run_dir:
+            return self
+
+        base_dir = self.output_dir
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidate = os.path.join(base_dir, stamp)
+        suffix = 2
+        while os.path.exists(candidate):
+            candidate = os.path.join(base_dir, f"{stamp}-{suffix:02d}")
+            suffix += 1
+
+        os.makedirs(candidate, exist_ok=False)
+        self.output_run_dir = candidate
+        self.output_dir = candidate
         return self
 
     @classmethod
