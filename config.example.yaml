@@ -33,7 +33,11 @@ budget:                     # convergence limits (NOT safety) — keep these
   # single page holds dozens of widgets. Without them the run looks like a loop.
   max_seconds: 900            # whole crawl phase (0/null = unbounded)
   max_seconds_per_page: 45    # time spent interacting with one page
-  max_interactions_per_page: 40   # clicks + form submits per page
+  max_seconds_per_interaction: 20  # one click/submit + its follow-up nav
+  max_interactions_per_page: 40    # clicks + form submits per page
+  # Trap defense: many URLs share one template (e.g. ?section=<plugin>, ?id=<n>).
+  # Visit at most this many concrete variants per template, then skip the rest.
+  max_variants_per_template: 3
 
 # Authenticated recon (optional): log in with a credential before crawling so
 # the tool sees pages/endpoints only available to a logged-in user.

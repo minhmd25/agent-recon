@@ -56,6 +56,23 @@ COMMON_PATHS = [
 
 log = get_logger(__name__)
 
+MAX_FORM_FILL_FIELDS = 12
+DESTRUCTIVE_FORM_HINTS = (
+    "delete",
+    "deleteall",
+    "remove",
+    "destroy",
+    "drop",
+    "wipe",
+    "deactivate",
+    "inactive",
+    "reset",
+    "xóa",
+    "xoa",
+    "hủy",
+    "huy",
+)
+
 
 class ReconOrchestrator:
     def __init__(self, config: ReconConfig):
@@ -257,6 +274,17 @@ class ReconOrchestrator:
             log.debug("form skipped (already authenticated): %s", form.action)
             return
 
+        if self._is_destructive_form(form):
+            form.skip_reason = "destructive form guarded"
+            log.debug("form skipped (destructive guard): %s", form.action)
+            return
+
+        fillable_count = self._fillable_field_count(form)
+        if fillable_count > MAX_FORM_FILL_FIELDS:
+            form.skip_reason = f"large form skipped ({fillable_count} fillable fields)"
+            log.debug("form skipped (too many fields): %s", form.action)
+            return
+
         # fill (heuristic + LLM if gating says so)
         values = await fill_form(form, self.llm, self.config.llm.form_field_threshold)
         if not values:
@@ -273,25 +301,69 @@ class ReconOrchestrator:
 
         Global SPA widgets such as the navbar search box appear on every route
         with the current page URL as their action. If we include the action, the
-        crawler submits the same widget repeatedly. For single-field forms, the
-        field identity is the useful key; for larger forms, keep the full form key.
+        crawler submits the same widget repeatedly. GET forms are read/filter
+        flows, so their field signature is the useful crawl unit; for mutating
+        multi-field forms, keep the full form key.
         """
-        if len(form.fields) <= 1:
-            names = ",".join(
-                sorted(
+        if len(form.fields) <= 1 or str(form.method).lower() == "get":
+            names = ReconOrchestrator._form_field_signature(form)
+            return f"{form.method.lower()} fields [{names}]"
+        return form.key()
+
+    @staticmethod
+    def _form_field_signature(form) -> str:
+        names = [
+            str(
+                f.get("name")
+                or f.get("id")
+                or f.get("selector")
+                or f.get("placeholder")
+                or f.get("label")
+                or ""
+            )
+            for f in form.fields
+            if ReconOrchestrator._is_fillable_field(f)
+        ]
+        if not names:
+            names = [
+                str(
+                    f.get("name")
+                    or f.get("id")
+                    or f.get("selector")
+                    or f.get("placeholder")
+                    or f.get("label")
+                    or ""
+                )
+                for f in form.fields
+            ]
+        return ",".join(sorted(n for n in names if n))
+
+    @staticmethod
+    def _fillable_field_count(form) -> int:
+        return sum(1 for f in form.fields if ReconOrchestrator._is_fillable_field(f))
+
+    @staticmethod
+    def _is_destructive_form(form) -> bool:
+        haystack = " ".join(
+            [
+                str(form.action or ""),
+                str(form.method or ""),
+                str(form.ui_selector or ""),
+                str(form.submit_selector or ""),
+                " ".join(
                     str(
                         f.get("name")
                         or f.get("id")
-                        or f.get("selector")
                         or f.get("placeholder")
                         or f.get("label")
+                        or f.get("selector")
                         or ""
                     )
                     for f in form.fields
-                )
-            )
-            return f"{form.method.lower()} single-field [{names}]"
-        return form.key()
+                ),
+            ]
+        ).lower()
+        return any(hint in haystack for hint in DESTRUCTIVE_FORM_HINTS)
 
     @staticmethod
     def _is_login_form(form) -> bool:

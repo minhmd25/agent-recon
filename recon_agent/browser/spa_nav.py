@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 
 from ..config import ReconConfig
 from ..logsetup import get_logger
-from ..safety.guards import should_skip_interaction
+from ..safety.guards import is_logout, should_skip_interaction
 from ..safety.rate_limit import RateLimiter
 from ..store.endpoint_store import EndpointStore
 from ..store.models import ActionLog
@@ -57,6 +57,9 @@ class SpaNavigator:
         # Wall-clock deadline for the whole crawl (set in crawl()); None = no cap.
         self._deadline: float | None = None
         self._queue_log_file = None
+        # template_key -> how many concrete variants we've already queued, used to
+        # cap query-value/id traps (e.g. ?section=<hundreds of plugins>).
+        self._template_counts: dict[str, int] = {}
 
     @property
     def page(self):
@@ -174,14 +177,20 @@ class SpaNavigator:
                     discovered_count=len(new_routes),
                 )
                 for r in new_routes:
-                    full = self._to_navigable(r, base_url)
+                    href, route_meta = self._route_href_and_meta(r)
+                    source = route_meta.pop("source", "discovered")
+                    full, skip_reason = self._navigation_candidate(
+                        href, base_url, route_meta
+                    )
                     if not full:
                         self._log_queue_event(
                             "enqueue_skip_invalid",
                             queue,
                             seen_targets=seen_targets,
-                            href=r,
-                            source="discovered",
+                            href=href,
+                            source=source,
+                            reason=skip_reason,
+                            **route_meta,
                         )
                         continue
                     target_key = self._target_key(full)
@@ -193,7 +202,9 @@ class SpaNavigator:
                             target=full,
                             depth=depth + 1,
                             target_key=target_key,
-                            source="discovered",
+                            source=source,
+                            href=href,
+                            **route_meta,
                         )
                         continue
                     if target_key in pending_keys:
@@ -204,17 +215,44 @@ class SpaNavigator:
                             target=full,
                             depth=depth + 1,
                             target_key=target_key,
-                            source="discovered",
+                            source=source,
+                            href=href,
+                            **route_meta,
                         )
                         continue
+                    # Per-template cap: once we've queued enough concrete variants
+                    # of one template (e.g. ?section=<plugin>), treat the rest as
+                    # redundant — this is the trap defense that keeps the queue
+                    # bounded without losing genuinely distinct routes.
+                    template_key = self._template_key(full)
+                    cap = self.config.budget.max_variants_per_template
+                    if cap and self._template_counts.get(template_key, 0) >= cap:
+                        self._log_queue_event(
+                            "enqueue_skip_template_cap",
+                            queue,
+                            seen_targets=seen_targets,
+                            target=full,
+                            depth=depth + 1,
+                            target_key=target_key,
+                            template_key=template_key,
+                            cap=cap,
+                            source=source,
+                            href=href,
+                            **route_meta,
+                        )
+                        continue
+                    self._template_counts[template_key] = (
+                        self._template_counts.get(template_key, 0) + 1
+                    )
                     self._enqueue_queue_target(
                         queue,
                         pending_keys,
                         full,
                         depth + 1,
-                        source="discovered",
-                        href=r,
+                        source=source,
+                        href=href,
                         seen_targets=seen_targets,
+                        **route_meta,
                     )
 
             self._log_queue_event(
@@ -299,13 +337,17 @@ class SpaNavigator:
 
     @staticmethod
     def _target_key(target: str) -> str:
-        """Canonical route key for BFS dedupe.
+        """Exact-dedup key: have we already queued *this concrete URL*?
 
-        Treat `#/x` and `http://host/#/x` as the same route, and drop concrete
-        query values from hash routes so repeated searches/chats do not replay the
-        same page-level interactions endlessly.
+        Templates variable PATH segments (pure-digit/uuid/date/hash ids) so a row
+        listing like /user/2/edit, /user/5/edit ... collapses, but KEEPS query
+        values so distinct query variants (?section=a vs ?section=b) remain
+        separate and can be sampled. The per-template cap (see `_template_key`)
+        bounds how many such variants we actually visit.
         """
-        from urllib.parse import parse_qsl, urlencode, urlparse
+        from urllib.parse import urlparse
+
+        from ..store.normalize import normalize_url, template_path
 
         if not target:
             return ""
@@ -315,12 +357,39 @@ class SpaNavigator:
         elif parsed.fragment:
             frag = parsed.fragment
         else:
-            return target.rstrip("/")
-        if "?" in frag:
-            path, query = frag.split("?", 1)
-            keys = [(k, "") for k, _ in parse_qsl(query, keep_blank_values=True)]
-            frag = path + ("?" + urlencode(keys) if keys else "")
-        return "#" + (frag if frag.startswith("/") else "/" + frag)
+            # Non-hash URL: template the path, keep the query verbatim.
+            return normalize_url(target, drop_query_values=False).rstrip("/")
+
+        frag_path = frag.split("?", 1)[0]
+        tmpl = template_path(frag_path if frag_path.startswith("/") else "/" + frag_path)
+        rest = frag[len(frag_path):]  # preserve ?query verbatim on hash routes
+        return "#" + (tmpl if tmpl.startswith("/") else "/" + tmpl) + rest
+
+    @staticmethod
+    def _template_key(target: str) -> str:
+        """Grouping key: which *template* does this URL belong to?
+
+        Drops query VALUES (keeps keys) on top of path templating, so every
+        /admin/settings.php?section=<plugin> shares one template key. The crawler
+        visits at most `max_variants_per_template` concrete variants per template,
+        which is what stops query-value traps (hundreds of sections, thousands of
+        ids) from dominating the queue.
+        """
+        from urllib.parse import parse_qsl, urlencode, urlparse
+
+        from ..store.normalize import normalize_url, template_path
+
+        if not target:
+            return ""
+        if target.startswith("#") or urlparse(target).fragment:
+            frag = target[1:] if target.startswith("#") else urlparse(target).fragment
+            path = frag.split("?", 1)[0]
+            tmpl = template_path(path if path.startswith("/") else "/" + path)
+            keys = sorted({k for k, _ in parse_qsl(
+                frag.split("?", 1)[1] if "?" in frag else "", keep_blank_values=True)})
+            q = "?" + urlencode([(k, "") for k in keys]) if keys else ""
+            return "#" + (tmpl if tmpl.startswith("/") else "/" + tmpl) + q
+        return normalize_url(target, drop_query_values=True).rstrip("/")
 
     async def _visit_base(self, url: str) -> None:
         """Navigate to a route, handling the three SPA cases correctly.
@@ -357,7 +426,7 @@ class SpaNavigator:
             )
             await self.engine.wait_settled()
 
-    async def _explore_current(self, base_state: str, depth: int) -> list[str]:
+    async def _explore_current(self, base_state: str, depth: int) -> list[object]:
         """Extract interactions at the current state, click safe clickables, diff.
 
         `base_state` is the route we are exploring; any interaction that navigates
@@ -386,13 +455,25 @@ class SpaNavigator:
         # 1. drain SPA route changes + init-script calls BEFORE any interaction,
         #    so we attribute them to this clean base state.
         await drain_init_calls(self.page, self.store, self.engine.scope)
-        discovered: list[str] = list(await drain_routes(self.page, self.store))
+        discovered: list[object] = [
+            {"href": route, "source": "route"} for route in await drain_routes(self.page, self.store)
+        ]
 
         # 2. links -> route queue (deterministic, no click needed)
-        for link in raw.get("links", []):
+        for link in sorted(raw.get("links", []), key=self._link_priority):
             href = link.get("href")
             if href:
-                discovered.append(href)
+                discovered.append(
+                    {
+                        "href": href,
+                        "source": "link",
+                        "link_text": link.get("text") or "",
+                        "selector": link.get("selector") or "",
+                        "location": link.get("location") or "",
+                        "visible": bool(link.get("visible", True)),
+                        "attrs": self._queue_attrs(link.get("attrs") or {}),
+                    }
+                )
 
         # 3. forms -> store + Phase-3 hook. A submit may navigate away (e.g. a GET
         #    search form), so restore base afterwards.
@@ -451,13 +532,16 @@ class SpaNavigator:
             await self._restore(base_state)
 
     async def _click_interaction(
-        self, selector: str, label: str, base_state: str, discovered: list[str]
+        self, selector: str, label: str, base_state: str, discovered: list[object]
     ) -> None:
         """One click interaction: click, collect, then restore/close transient UI."""
         await self._safe_click(selector, label)
         # a click may push a route or fire calls — collect, then restore.
         await drain_init_calls(self.page, self.store, self.engine.scope)
-        discovered.extend(await drain_routes(self.page, self.store))
+        discovered.extend(
+            {"href": route, "source": "click_route"}
+            for route in await drain_routes(self.page, self.store)
+        )
         if not await self._at_base(base_state):
             await self._restore(base_state)
         else:
@@ -487,7 +571,7 @@ class SpaNavigator:
                           performed=False, reason="interaction timeout")
             )
 
-    async def _click_visible_options(self, base_state: str, discovered: list[str]) -> None:
+    async def _click_visible_options(self, base_state: str, discovered: list[object]) -> None:
         """Click transient dropdown/list options opened by the previous click.
 
         Many SPA dropdowns render options into a global overlay after clicking a
@@ -512,7 +596,10 @@ class SpaNavigator:
                 continue
             await self._safe_click(selector, label)
             await drain_init_calls(self.page, self.store, self.engine.scope)
-            discovered.extend(await drain_routes(self.page, self.store))
+            discovered.extend(
+                {"href": route, "source": "click_route"}
+                for route in await drain_routes(self.page, self.store)
+            )
             if not await self._at_base(base_state):
                 await self._restore(base_state)
                 return
@@ -653,24 +740,143 @@ class SpaNavigator:
                           performed=False, reason=f"error: {type(exc).__name__}")
             )
 
+    @staticmethod
+    def _route_href_and_meta(route: object) -> tuple[str, dict]:
+        if isinstance(route, dict):
+            href = str(route.get("href") or "")
+            meta = {
+                k: v
+                for k, v in route.items()
+                if k != "href" and v not in (None, "", {}, [])
+            }
+            return href, meta
+        return str(route or ""), {}
+
+    @staticmethod
+    def _queue_attrs(attrs: dict) -> dict:
+        keep = ("id", "class", "title", "aria-label", "role")
+        return {k: str(attrs[k])[:200] for k in keep if attrs.get(k)}
+
+    @staticmethod
+    def _link_priority(link: dict) -> tuple[int, int, str]:
+        href = str(link.get("href") or "").lower()
+        text = str(link.get("text") or "").lower()
+        location = str(link.get("location") or "")
+        location_rank = {
+            "sidebar": 0,
+            "nav": 1,
+            "content": 2,
+            "chrome": 3,
+        }.get(location, 2)
+        noise = 0
+        if (
+            href in {"", "#"}
+            or (href.startswith("#") and not href.startswith(("#/", "#!")))
+            or "logout" in href
+            or "switchrole" in href
+            or "sesskey=" in href
+            or "lang=" in href
+            or "logout" in text
+        ):
+            noise = 1
+        return (noise, location_rank, href)
+
+    def _navigation_candidate(
+        self, href: str, base_url: str, metadata: dict | None = None
+    ) -> tuple[str | None, str]:
+        """Normalize a discovered href, and explain why non-routes are skipped."""
+        from urllib.parse import urljoin, urlparse, urlunparse
+
+        href = (href or "").strip()
+        if not href:
+            return None, "empty_href"
+
+        parsed_href = urlparse(href)
+        if parsed_href.scheme and parsed_href.scheme not in {"http", "https"}:
+            return None, "unsupported_scheme"
+
+        if href.startswith("#"):
+            # Only real SPA hash routes are navigable. Page anchors like
+            # #maincontent/#sb-1/#contacts-tab-panel just churn the queue.
+            if href.startswith(("#/", "#!")):
+                return href, ""
+            return None, "hash_anchor"
+
+        if href.startswith(("http://", "https://")):
+            full = href
+        else:
+            full = urljoin(base_url, href)
+
+        if not self.engine.scope.in_scope(full):
+            return None, "out_of_scope"
+
+        parsed = urlparse(full)
+        if parsed.fragment and not parsed.fragment.startswith(("/", "!")):
+            full = urlunparse(parsed._replace(fragment=""))
+            parsed = urlparse(full)
+
+        skip_reason = self._navigation_skip_reason(full, metadata or {})
+        if skip_reason:
+            return None, skip_reason
+        return full, ""
+
     def _to_navigable(self, href: str, base_url: str) -> str | None:
         """Decide if a discovered href should be queued, and in what form."""
-        from urllib.parse import urlparse
+        full, _ = self._navigation_candidate(href, base_url)
+        return full
 
-        if not href:
-            return None
-        # in-scope only
-        if href.startswith(("http://", "https://")):
-            if not self.engine.scope.in_scope(href):
-                return None
-            return href
-        if href.startswith("#"):
-            # hash route -> navigate live as a path
-            return href
-        if href.startswith("/"):
-            base = urlparse(base_url)
-            return f"{base.scheme}://{base.netloc}{href}"
-        return None
+    @staticmethod
+    def _navigation_skip_reason(full: str, metadata: dict) -> str:
+        from urllib.parse import parse_qsl, urlparse
+
+        parsed = urlparse(full)
+        path = parsed.path.lower()
+        query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        query_keys = {k.lower() for k, _ in query_pairs}
+        haystack = " ".join(
+            [
+                full,
+                str(metadata.get("link_text") or ""),
+                str(metadata.get("selector") or ""),
+                str(metadata.get("attrs") or ""),
+            ]
+        ).lower()
+
+        if is_logout(haystack) or "/login/logout" in path or path.endswith("/logout.php"):
+            return "logout"
+        if "switchrole" in path or "switchrole" in haystack:
+            return "switchrole"
+        if "customizer.php" in path:
+            return "theme_customizer"
+        if "lang" in query_keys:
+            return "language_toggle"
+        if "sesskey" in query_keys:
+            return "session_action"
+        if any(k.startswith("bui_") for k in query_keys):
+            return "dashboard_edit_action"
+        state_changing_keys = {
+            "adminedit",
+            "delete",
+            "deleteid",
+            "deleteall",
+            "remove",
+            "removeid",
+            "hide",
+            "hideid",
+            "show",
+            "showid",
+            "move",
+            "moveid",
+            "editid",
+            "confirm",
+            "confirmdelete",
+        }
+        if query_keys & state_changing_keys:
+            return "state_changing_query"
+        path_tail = path.rsplit("/", 1)[-1]
+        if any(word in path_tail for word in ("delete", "remove", "destroy")):
+            return "state_changing_path"
+        return ""
 
 
 _OVERLAY_DISMISS_JS = r"""

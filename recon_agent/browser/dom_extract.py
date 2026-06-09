@@ -32,7 +32,7 @@ from ..store.models import FormSpec
 # The DOM extractor, as a JS arrow-function source string.
 #
 # Shape returned to Python:
-#   links:         [{href, text, attrs}]
+#   links:         [{href, text, attrs, selector, location, visible}]
 #   forms:         [{action, method, id, selector, submit_selector,
 #                    fields:[{tag,type,name,id,placeholder,label,context,
 #                             role,required,disabled,value,selector,visible,
@@ -87,6 +87,41 @@ DOM_EXTRACT_JS = r"""
         Number(style.opacity) === 0) return false;
     const box = el.getBoundingClientRect();
     return box.width > 0 && box.height > 0;
+  };
+
+  // ---- shell location classification ------------------------------------
+  const sidebarContainerSelector = [
+    "mat-sidenav",
+    ".sidebar",
+    ".side-nav",
+    ".sidenav",
+    ".fixed-sidebar-left",
+    ".moove-sidebar",
+    ".moove-sidebar-scroll",
+    "[id*=sidebar i]",
+    "[class*=sidebar i]",
+    "[data-region=drawer]"
+  ].join(",");
+  const navContainerSelector = [
+    sidebarContainerSelector,
+    "nav",
+    "[role=navigation]",
+    ".nav",
+    ".navigation"
+  ].join(",");
+  const chromeContainerSelector = [
+    "header",
+    "footer",
+    "mat-toolbar",
+    ".mat-toolbar",
+    ".navbar",
+    "[role=banner]"
+  ].join(",");
+  const elementLocation = (el) => {
+    if (el.closest(sidebarContainerSelector)) return "sidebar";
+    if (el.closest(navContainerSelector)) return "nav";
+    if (el.closest(chromeContainerSelector)) return "chrome";
+    return "content";
   };
 
   // ---- label detection for a field element -------------------------------
@@ -214,6 +249,9 @@ DOM_EXTRACT_JS = r"""
         "",
       text: (a.textContent || "").trim().slice(0, 200),
       attrs: attrs,
+      selector: generateSelector(a),
+      location: elementLocation(a),
+      visible: isVisible(a),
     };
   });
 
@@ -349,9 +387,6 @@ DOM_EXTRACT_JS = r"""
   // Classify each button as "nav" (global shell: navbar, sidebar, footer) or
   // "content" (page-specific). The crawler can use this to re-click content
   // buttons when visiting a new route while skipping redundant nav clicks.
-  const navContainerSelector =
-    "nav, mat-toolbar, mat-sidenav, [role=navigation], [role=banner]," +
-    "header, footer, .navbar, .sidebar, .mat-toolbar";
   const buttons = [];
   const seenBtnSels = new Set();
   for (const b of buttonEls) {
@@ -359,7 +394,7 @@ DOM_EXTRACT_JS = r"""
     const sel = generateSelector(b);
     if (!sel || seenBtnSels.has(sel)) continue;
     seenBtnSels.add(sel);
-    const location = b.closest(navContainerSelector) ? "nav" : "content";
+    const location = elementLocation(b) === "content" ? "content" : "nav";
     buttons.push({
       text: (b.textContent || b.value || "").trim().slice(0, 200),
       type: (b.getAttribute("type") || b.tagName.toLowerCase()).toLowerCase(),

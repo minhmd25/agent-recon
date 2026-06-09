@@ -96,6 +96,13 @@ class BudgetConfig(BaseModel):
     max_seconds_per_interaction: float | None = 20.0
     # Hard cap on interactions (clicks + form submits) per page.
     max_interactions_per_page: int = 40
+    # How many distinct URLs sharing one canonical template to actually visit
+    # (e.g. /admin/settings.php?section=<plugin> has hundreds of variants — they
+    # share a handler, so a few representatives are enough). The crawler dedupes
+    # by template; this caps how many concrete variants of a template it visits
+    # before treating the rest as redundant. Prevents query-value traps from
+    # dominating the queue while still sampling a few real variants.
+    max_variants_per_template: int = 3
 
 
 class LLMConfig(BaseModel):

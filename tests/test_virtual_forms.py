@@ -59,6 +59,36 @@ async def test_extracts_virtual_spa_form_and_ignores_nav_button():
 
 
 @pytest.mark.asyncio
+async def test_link_extraction_includes_selector_and_shell_location():
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(
+            """
+            <aside class="fixed-sidebar-left">
+              <a id="calendar-menu" href="/calendar/view.php?view=month">Lịch</a>
+            </aside>
+            <header>
+              <a id="profile-link" href="/user/profile.php?id=2">Profile</a>
+            </header>
+            <main>
+              <a id="content-link" href="/course/index.php">Course</a>
+            </main>
+            """
+        )
+
+        raw = await extract_interactions(page)
+        by_id = {link["attrs"]["id"]: link for link in raw["links"]}
+
+        assert by_id["calendar-menu"]["selector"] == "#calendar-menu"
+        assert by_id["calendar-menu"]["location"] == "sidebar"
+        assert by_id["profile-link"]["location"] == "chrome"
+        assert by_id["content-link"]["location"] == "content"
+
+        await browser.close()
+
+
+@pytest.mark.asyncio
 async def test_submit_virtual_form_fills_by_field_id_and_selector():
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
