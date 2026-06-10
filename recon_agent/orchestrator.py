@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from urllib.parse import urljoin
 
 from .agent.auth_classifier import classify_auth
-from .agent.classifier import classify_endpoints
+from .agent.classifier import ClassificationStats, apply_rule_categories, classify_endpoints
 from .agent.client import LLMClient
 from .agent.form_filler import fill_form
 from .agent.gating import classify_side_effect
@@ -88,6 +88,8 @@ class ReconOrchestrator:
         self._current_phase = "init"
         self._finished = False
         self._attempted_forms: set[str] = set()
+        self._crawl_meta: dict = {}
+        self._llm_meta: dict = {}
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
         self._post_login_url: str | None = None
@@ -234,9 +236,11 @@ class ReconOrchestrator:
         if seeds:
             log.info("phase 2: seeding crawl with post-login page %s", seeds[0])
         await navigator.crawl(self.config.target_url, seeds=seeds)
-        log.info("phase 2 done: %d api endpoints, %d routes, %d forms",
+        self._crawl_meta = navigator.summary()
+        log.info("phase 2 done: %d api endpoints, %d routes, %d forms (stop=%s, queued=%d)",
                  len(self.store.api_endpoints), len(self.store.routes),
-                 len(self.store.forms))
+                 len(self.store.forms), self._crawl_meta.get("crawl_stop_reason"),
+                 self._crawl_meta.get("queue_remaining", 0))
 
     async def _handle_form(self, form) -> None:
         """Phase-3 hook fired during crawl: decide + (maybe) submit a form."""
@@ -248,7 +252,10 @@ class ReconOrchestrator:
 
         form.side_effect = classify_side_effect(form)
 
-        # safe-mode: only submit idempotent forms
+        # safe-mode: record forms by default; submit only explicitly-allowed GET/search forms.
+        if self.config.safety.safe_mode and not self.config.safety.safe_submit_get_forms:
+            form.skip_reason = "safe-mode: form submission disabled"
+            return
         if self.config.safety.safe_mode and form.side_effect != SIDE_EFFECT_IDEMPOTENT:
             form.skip_reason = "safe-mode: mutating form not submitted"
             return
@@ -514,17 +521,39 @@ class ReconOrchestrator:
         except Exception:
             pass
 
-        # classify all collected endpoints, write categories back
-        if not self.llm.budget_exceeded():
-            mapping = await classify_endpoints(self.store.api_endpoints, self.llm)
-            applied = 0
-            for ep in self.store.api_endpoints:
+        # Cheap rules first; the LLM only handles the ambiguous tail.
+        endpoints = self.store.api_endpoints
+        stats = ClassificationStats()
+        stats.rule_categorized = apply_rule_categories(endpoints)
+        ambiguous = [ep for ep in endpoints if not ep.category]
+        max_ambiguous = max(0, self.config.llm.max_classify_endpoints)
+        if max_ambiguous:
+            ambiguous = ambiguous[:max_ambiguous]
+
+        applied = stats.rule_categorized
+        if ambiguous and not self.llm.budget_exceeded():
+            mapping = await classify_endpoints(ambiguous, self.llm, stats)
+            for ep in endpoints:
+                if ep.category:
+                    continue
                 if ep.key() in mapping:
                     ep.category = mapping[ep.key()]
                     applied += 1
-            log.info("phase 3 done: categorized %d/%d endpoints (%d LLM calls, %d tokens)",
-                     applied, len(self.store.api_endpoints), self.llm.calls,
-                     self.llm.tokens_used)
+
+        categorized = sum(1 for ep in endpoints if ep.category)
+        self._llm_meta = {
+            "rule_categorized": stats.rule_categorized,
+            "llm_attempted": stats.llm_attempted,
+            "llm_mapped": stats.llm_mapped,
+            "llm_failures": stats.llm_failures,
+            "categorized": categorized,
+            "total_endpoints": len(endpoints),
+        }
+        log.info(
+            "phase 3 done: categorized %d/%d endpoints (rules=%d, llm=%d/%d, failures=%d, %d LLM calls, %d tokens)",
+            categorized, len(endpoints), stats.rule_categorized, stats.llm_mapped,
+            stats.llm_attempted, stats.llm_failures, self.llm.calls, self.llm.tokens_used,
+        )
 
     # --- finish / report -----------------------------------------------------
 
@@ -598,6 +627,10 @@ class ReconOrchestrator:
             "log_path": os.path.join(self.config.output_dir, "recon.log"),
             "queue_log_path": os.path.join(self.config.output_dir, QUEUE_LOG_NAME),
         }
+        meta.update(self._crawl_meta)
+        meta.update({f"llm_{k}": v for k, v in self._llm_meta.items()})
+        if self._crawl_meta:
+            meta["coverage_complete"] = self._crawl_meta.get("crawl_stop_reason") == "queue_empty"
         if error is not None:
             meta["error_type"] = type(error).__name__
             meta["error"] = str(error)

@@ -61,6 +61,9 @@ class SpaNavigator:
         # template_key -> how many concrete variants we've already queued, used to
         # cap query-value/id traps (e.g. ?section=<hundreds of plugins>).
         self._template_counts: dict[str, int] = {}
+        self.stop_reason = "not_started"
+        self.queue_remaining = 0
+        self.seen_count = 0
 
     @property
     def page(self):
@@ -94,6 +97,9 @@ class SpaNavigator:
 
             while queue and self._pages_visited < self.config.budget.max_pages:
                 if self._deadline is not None and time.monotonic() >= self._deadline:
+                    self.stop_reason = "global_time_budget"
+                    self.queue_remaining = len(queue)
+                    self.seen_count = len(seen_targets)
                     log.info("crawl: global time budget reached (%.0fs) — stopping with "
                              "%d pages visited, %d queued", max_seconds,
                              self._pages_visited, len(queue))
@@ -256,11 +262,20 @@ class SpaNavigator:
                         **route_meta,
                     )
 
+            if self.stop_reason == "not_started":
+                if not queue:
+                    self.stop_reason = "queue_empty"
+                elif self._pages_visited >= self.config.budget.max_pages:
+                    self.stop_reason = "max_pages"
+                else:
+                    self.stop_reason = "page_budget"
+            self.queue_remaining = len(queue)
+            self.seen_count = len(seen_targets)
             self._log_queue_event(
                 "done",
                 queue,
                 seen_targets=seen_targets,
-                reason="queue_empty" if not queue else "page_budget",
+                reason=self.stop_reason,
             )
         finally:
             self._close_queue_log()
@@ -268,6 +283,19 @@ class SpaNavigator:
     @property
     def queue_log_path(self) -> str:
         return os.path.join(self.config.output_dir, QUEUE_LOG_NAME)
+
+    def summary(self) -> dict:
+        """Crawl coverage metadata for reports and operator status."""
+        return {
+            "crawl_status": "complete" if self.stop_reason == "queue_empty" else "partial",
+            "crawl_stop_reason": self.stop_reason,
+            "pages_visited": self._pages_visited,
+            "queue_remaining": self.queue_remaining,
+            "seen_count": self.seen_count,
+            "max_pages": self.config.budget.max_pages,
+            "max_depth": self.config.budget.max_depth,
+            "max_seconds": self.config.budget.max_seconds,
+        }
 
     def _open_queue_log(self) -> None:
         if self._queue_log_file is not None:
@@ -523,7 +551,8 @@ class SpaNavigator:
                     continue
             elif click_key in self._clicked_content_selectors:
                 continue
-            skip, reason = should_skip_interaction(text, self.config.safety.safe_mode)
+            guard_text = " ".join([text, selector, str(btn.get("attrs") or "")])
+            skip, reason = should_skip_interaction(guard_text, self.config.safety.safe_mode)
             if skip:
                 self.store.log_action(
                     ActionLog(kind="click", target=selector, detail=text.strip(),

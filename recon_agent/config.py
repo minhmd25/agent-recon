@@ -36,6 +36,7 @@ class SafetyConfig(BaseModel):
     # Logout guard is ALWAYS on regardless of safe_mode (see guards.py).
     rate_limit_rps: float | None = None   # None => no throttle (experimental)
     submit_mutating_forms: bool = True    # aggressive default; safe_mode flips it
+    safe_submit_get_forms: bool = False   # safe-mode default: record forms, do not submit
     require_auth: bool = False        # gate the run behind an explicit ack
 
 
@@ -87,15 +88,15 @@ class BudgetConfig(BaseModel):
     max_llm_tokens: int = 500_000
     # Time budgets (seconds). 0/None => unbounded (not recommended on real apps).
     max_seconds: float | None = 900.0          # whole crawl phase
-    max_seconds_per_page: float | None = 45.0  # one page's interactions
+    max_seconds_per_page: float | None = 25.0  # one page's interactions
     # Hard ceiling on a SINGLE interaction (one click/submit + its follow-up nav).
     # This is what actually prevents one hung op from blowing the page budget:
     # the per-page/global deadlines are only checked *between* interactions, so a
     # single slow navigation (e.g. a goto bounded by nav_timeout_ms) could exceed
     # them. Wrapping each interaction in this timeout keeps the budget honest.
-    max_seconds_per_interaction: float | None = 20.0
+    max_seconds_per_interaction: float | None = 8.0
     # Hard cap on interactions (clicks + form submits) per page.
-    max_interactions_per_page: int = 40
+    max_interactions_per_page: int = 15
     # How many distinct URLs sharing one canonical template to actually visit
     # (e.g. /admin/settings.php?section=<plugin> has hundreds of variants — they
     # share a handler, so a few representatives are enough). The crawler dedupes
@@ -133,6 +134,7 @@ class LLMConfig(BaseModel):
     # "auto": heuristic first, LLM only for hard forms. "always": call the LLM
     # for every discovered fillable form and only fall back to heuristics if it fails.
     form_fill_mode: str = "auto"       # auto | always
+    max_classify_endpoints: int = 120   # LLM only sees ambiguous endpoints after rules
 
 
 class ReconConfig(BaseModel):
@@ -148,7 +150,7 @@ class ReconConfig(BaseModel):
 
     headless: bool = True
     nav_timeout_ms: int = 15_000
-    networkidle_ms: int = 2_000       # quiet window to consider a route "settled"
+    networkidle_ms: int = 1_000       # quiet window to consider a route "settled"
     output_dir: str = "./recon_output"
     output_run_dir: str | None = None
     stop_after_phase: int | None = None   # for testing individual phases

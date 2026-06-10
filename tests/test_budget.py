@@ -41,6 +41,11 @@ async def test_global_time_budget_stops_crawl(tmp_path):
     # And it still produced a report with what it found so far.
     assert result["json_path"]
     assert result["export"]["stats"]["api_count"] > 0
+    assert result["meta"]["crawl_stop_reason"] in {"global_time_budget", "queue_empty", "max_pages"}
+    assert result["meta"]["coverage_complete"] is (
+        result["meta"]["crawl_stop_reason"] == "queue_empty"
+    )
+    assert result["meta"]["queue_remaining"] >= 0
 
 
 @pytest.mark.asyncio

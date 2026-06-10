@@ -42,7 +42,7 @@ budget:                     # convergence limits (NOT safety) — keep these
 # Authenticated recon (optional): log in with a credential before crawling so
 # the tool sees pages/endpoints only available to a logged-in user.
 auth:
-  enabled: true
+  enabled: true 
   username: "admin"
   password: "Vnr@1234"
   # login_url: null         # null => use target_url (the page with the form)

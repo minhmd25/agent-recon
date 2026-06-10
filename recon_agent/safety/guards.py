@@ -31,10 +31,20 @@ LOGOUT_RE: re.Pattern = re.compile(
 DENY_RE: re.Pattern = re.compile(
     r"\b("
     r"delete|remove|destroy|drop|wipe|reset|"
-    r"deactivate|close\s+account|pay|checkout|purchase|"
+    r"deactivate|activate|enable|disable|close\s+account|pay|checkout|purchase|"
     r"confirm|unsubscribe|send|publish|submit\s+order|"
-    r"xóa|hủy|thanh\s?toán|gửi|xác\s?nhận"
+    r"register|save|edit|add|create|update|approve|reject|assign|"
+    r"import|upload|purge|config|role|permission|brickfield|handle-action|"
+    r"xóa|xoa|hủy|huy|thanh\s?toán|gửi|gui|xác\s?nhận|xac\s?nhan|"
+    r"kích\s?hoạt|kich\s?hoat|lưu|luu|thêm|them|duyệt|duyet|gán|gan|"
+    r"cấu\s?hình|cau\s?hinh"
     r")\b",
+    re.IGNORECASE,
+)
+
+SENSITIVE_PATH_RE: re.Pattern = re.compile(
+    r"(/admin/|/roles?/|/question/|/coursemanagement/|/user/edit|"
+    r"/repository/|/draftfiles?|brickfield|purge|activation|registration|handle-action)",
     re.IGNORECASE,
 )
 
@@ -53,6 +63,13 @@ def is_destructive(text: str) -> bool:
     return DENY_RE.search(text) is not None
 
 
+def is_sensitive_target(text: str) -> bool:
+    """True if `text` contains a URL/path that is too risky for safe-mode clicks."""
+    if not text:
+        return False
+    return SENSITIVE_PATH_RE.search(text) is not None
+
+
 def should_skip_interaction(text: str, safe_mode: bool) -> tuple[bool, str]:
     """Decide whether to skip an interaction and why.
 
@@ -63,6 +80,8 @@ def should_skip_interaction(text: str, safe_mode: bool) -> tuple[bool, str]:
     """
     if is_logout(text):
         return True, "logout"
+    if safe_mode and is_sensitive_target(text):
+        return True, "safe-mode: sensitive target"
     if safe_mode and is_destructive(text):
-        return True, "destructive"
+        return True, "safe-mode: destructive"
     return False, ""

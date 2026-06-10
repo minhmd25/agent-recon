@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from recon_agent.browser.spa_nav import SpaNavigator
 from recon_agent.config import ReconConfig
 from recon_agent.orchestrator import ReconOrchestrator
+from recon_agent.safety.guards import should_skip_interaction
 from recon_agent.safety.rate_limit import RateLimiter
 from recon_agent.store.endpoint_store import EndpointStore
 from recon_agent.store.models import FormSpec
@@ -73,6 +76,23 @@ def test_sidebar_links_are_prioritized_before_chrome_links():
     assert ordered[-1]["href"].endswith("/login/logout.php")
 
 
+def test_safe_mode_guard_blocks_sensitive_labels_and_targets():
+    blocked = [
+        "Kích hoạt Brickfield",
+        "activate plugin",
+        "save role permission",
+        "https://example.test/admin/tool/brickfield/registration.php",
+        "https://example.test/api/vnr/course/coursemanagement/handle-action",
+        "https://example.test/question/edit.php",
+    ]
+    for text in blocked:
+        skip, reason = should_skip_interaction(text, safe_mode=True)
+        assert skip is True
+        assert reason.startswith("safe-mode:")
+
+    assert should_skip_interaction("Kích hoạt Brickfield", safe_mode=False) == (False, "")
+
+
 def test_form_guard_skips_destructive_and_overlarge_forms():
     destructive = FormSpec(
         action="https://example.test/question/edit.php?deleteall=1",
@@ -100,6 +120,30 @@ def test_form_guard_skips_destructive_and_overlarge_forms():
     assert ReconOrchestrator._form_attempt_key(read_filter_a) == (
         ReconOrchestrator._form_attempt_key(read_filter_b)
     )
+
+
+async def _noop_submit(form, values):
+    raise AssertionError("safe-mode should not submit forms by default")
+
+
+@pytest.mark.asyncio
+async def test_safe_mode_does_not_submit_get_forms_by_default(tmp_path, monkeypatch):
+    config = ReconConfig(target_url="https://example.test/", output_dir=str(tmp_path))
+    config.safety.safe_mode = True
+    config.safety.safe_submit_get_forms = False
+    orch = ReconOrchestrator(config)
+    monkeypatch.setattr(orch, "_submit_form", _noop_submit)
+
+    form = FormSpec(
+        action="https://example.test/search.php",
+        method="get",
+        fields=[{"name": "q", "type": "search"}],
+    )
+
+    await orch._handle_form(form)
+
+    assert form.submitted is False
+    assert form.skip_reason == "safe-mode: form submission disabled"
 
 
 class TestClickDedup:

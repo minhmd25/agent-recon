@@ -15,12 +15,67 @@ index is cheap to echo and we map it back to the exact endpoint locally.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
 from ..store.models import ApiEndpoint
 from .client import LLMClient
 
 # Largest number of endpoints to describe in one structured call. Kept modest so
 # the echoed indices + categories comfortably fit the output-token ceiling.
-_BATCH_SIZE = 40
+_BATCH_SIZE = 30
+
+
+@dataclass
+class ClassificationStats:
+    rule_categorized: int = 0
+    llm_attempted: int = 0
+    llm_mapped: int = 0
+    llm_failures: int = 0
+
+
+def rule_category(ep: ApiEndpoint) -> str | None:
+    """Cheap deterministic category for common Moodle/LMS/API endpoints."""
+    parsed = urlparse(ep.url_template)
+    haystack = " ".join(
+        [parsed.path, parsed.query, " ".join(ep.param_names), ep.source, ep.method]
+    ).lower()
+    path = parsed.path.lower()
+
+    if any(x in haystack for x in ("delete", "remove", "hide", "show", "approve", "reject", "save", "create", "update", "add", "assign", "handle-action")):
+        return "state-changing"
+    if any(x in haystack for x in ("auth", "login", "logout", "token", "session", "sesskey")):
+        return "auth"
+    if any(x in path for x in ("/admin/", "/role", "/roles/")) or any(x in haystack for x in ("permission", "capability", "mfa")):
+        return "admin"
+    if any(x in path for x in ("/user/", "/profile", "/account", "user_picker")):
+        return "user"
+    if any(x in path for x in ("/course/", "/learningplan/", "/grade/", "/quiz/", "/question/", "/exam")):
+        return "learning"
+    if any(x in haystack for x in ("report", "export", "datasource", "grader")):
+        return "reporting"
+    if any(x in haystack for x in ("upload", "draftfile", "pluginfile", "repository", "file")):
+        return "file"
+    if any(x in path for x in ("/theme/", "/assets/", "/static/", "/media/", "/pix/")):
+        return "static"
+    if any(x in path for x in ("/message", "/chatbot", "/ai/", "/api/local/ai")):
+        return "messaging-ai"
+    if "/api/" in path or "/ajax/" in path or path.endswith("ajax.php"):
+        return "api"
+    return None
+
+
+def apply_rule_categories(endpoints: list[ApiEndpoint]) -> int:
+    """Apply deterministic categories in-place; return number newly categorized."""
+    applied = 0
+    for ep in endpoints:
+        if ep.category:
+            continue
+        category = rule_category(ep)
+        if category:
+            ep.category = category
+            applied += 1
+    return applied
 
 
 def _compact(ep: ApiEndpoint) -> str:
@@ -35,7 +90,7 @@ def _batches(items: list[ApiEndpoint], size: int) -> list[list[ApiEndpoint]]:
 
 
 async def classify_endpoints(
-    endpoints: list[ApiEndpoint], client: LLMClient
+    endpoints: list[ApiEndpoint], client: LLMClient, stats: ClassificationStats | None = None
 ) -> dict[str, str]:
     """Return `{endpoint.key(): category}` for the given endpoints.
 
@@ -91,13 +146,18 @@ async def classify_endpoints(
             "its index `i`.\n" + "\n".join(lines)
         )
 
+        if stats is not None:
+            stats.llm_attempted += len(batch)
         response = await client.complete_json(
             system, user, schema, label="endpoint_classify"
         )
         if not response:
+            if stats is not None:
+                stats.llm_failures += 1
             # Disabled / over budget / error: stop, keep what we have.
             break
 
+        mapped_this_batch = 0
         for entry in response.get("classes") or []:
             if not isinstance(entry, dict):
                 continue
@@ -110,5 +170,10 @@ async def classify_endpoints(
             except (ValueError, KeyError, TypeError):
                 continue
             result[key] = str(category)
+            mapped_this_batch += 1
+        if stats is not None:
+            stats.llm_mapped += mapped_this_batch
+            if mapped_this_batch == 0:
+                stats.llm_failures += 1
 
     return result

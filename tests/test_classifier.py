@@ -2,7 +2,7 @@
 
 import pytest
 
-from recon_agent.agent.classifier import classify_endpoints
+from recon_agent.agent.classifier import apply_rule_categories, classify_endpoints, rule_category
 from recon_agent.store.models import ApiEndpoint
 
 
@@ -62,3 +62,28 @@ async def test_disabled_client_returns_empty():
 @pytest.mark.asyncio
 async def test_empty_endpoints_no_call():
     assert await classify_endpoints([], _StubClient()) == {}
+
+
+def test_rule_category_covers_moodle_lms_endpoints():
+    cases = [
+        (ApiEndpoint("GET", "https://h/login/index.php"), "auth"),
+        (ApiEndpoint("GET", "https://h/admin/roles/check.php"), "admin"),
+        (ApiEndpoint("GET", "https://h/user/profile.php"), "user"),
+        (ApiEndpoint("GET", "https://h/course/view.php"), "learning"),
+        (ApiEndpoint("GET", "https://h/local/module/vnr/report/export_report.php"), "reporting"),
+        (ApiEndpoint("POST", "https://h/api/vnr/course/coursemanagement/handle-action"), "state-changing"),
+        (ApiEndpoint("GET", "https://h/pluginfile.php"), "file"),
+        (ApiEndpoint("GET", "https://h/theme/moove/js/app.js"), "static"),
+        (ApiEndpoint("GET", "https://h/api/local/ai/chatbot/conversation"), "messaging-ai"),
+    ]
+    for endpoint, expected in cases:
+        assert rule_category(endpoint) == expected
+
+
+def test_apply_rule_categories_preserves_existing_categories():
+    existing = ApiEndpoint("GET", "https://h/course/view.php", category="custom")
+    fresh = ApiEndpoint("GET", "https://h/report/export.php")
+
+    assert apply_rule_categories([existing, fresh]) == 1
+    assert existing.category == "custom"
+    assert fresh.category == "reporting"
