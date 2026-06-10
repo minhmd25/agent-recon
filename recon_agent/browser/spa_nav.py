@@ -524,6 +524,7 @@ class SpaNavigator:
                 await self._bounded(
                     self._handle_form_interaction(stored, base_state),
                     label=f"form {form.action}",
+                    deadline=page_deadline,
                 )
 
         # 4. click buttons/role=button to reveal hidden endpoints (aggressive),
@@ -575,6 +576,7 @@ class SpaNavigator:
             await self._bounded(
                 self._click_interaction(selector, text.strip(), base_state, discovered),
                 label=f"click {selector}",
+                deadline=page_deadline,
             )
 
         return discovered
@@ -602,15 +604,23 @@ class SpaNavigator:
             await self._click_visible_options(base_state, discovered)
             await self._close_transient_ui()
 
-    async def _bounded(self, coro, label: str) -> None:
+    async def _bounded(self, coro, label: str, deadline: float | None = None) -> None:
         """Run one interaction under a hard timeout so it cannot blow the budget.
 
         The per-page/global deadlines are only checked *between* interactions; a
         single slow navigation could otherwise stall indefinitely. Wrapping each
-        interaction in a timeout is what actually keeps the budget honest. On
-        timeout we log and try to bring the page back to a usable base state.
+        interaction in a timeout is what actually keeps the budget honest. When a
+        page `deadline` is given, the interaction timeout is clamped to the time
+        left on the page so one dense page (dozens of Moodle admin widgets) can't
+        overrun its budget and starve the rest of the crawl. On timeout we log and
+        try to bring the page back to a usable base state.
         """
         limit = self.config.budget.max_seconds_per_interaction
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            limit = min(limit, remaining) if limit else remaining
         if not limit:
             await coro
             return

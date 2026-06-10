@@ -108,8 +108,8 @@ class BudgetConfig(BaseModel):
     max_llm_calls: int = 200
     max_llm_tokens: int = 500_000
     # Time budgets (seconds). 0/None => unbounded (not recommended on real apps).
-    max_seconds: float | None = 900.0          # whole crawl phase
-    max_seconds_per_page: float | None = 25.0  # one page's interactions
+    max_seconds: float | None = 1800.0        # whole crawl phase
+    max_seconds_per_page: float | None = 22.0  # one page's interactions (clamped)
     # Hard ceiling on a SINGLE interaction (one click/submit + its follow-up nav).
     # This is what actually prevents one hung op from blowing the page budget:
     # the per-page/global deadlines are only checked *between* interactions, so a

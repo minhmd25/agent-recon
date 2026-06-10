@@ -46,6 +46,34 @@ def test_enrich_endpoint_derives_facets():
     assert get_ep.accepts_body is False
 
 
+def test_auth_required_inferred_on_authenticated_run():
+    """On an authenticated crawl the app answers 200 (not 401/403), so
+    auth_required must be inferred for the logged-in surface — except clearly
+    public paths (login flow, static assets, metadata probes)."""
+    store = EndpointStore()
+    store.add_api("GET", "http://h/admin/users/42", source="network", status=200)
+    store.add_api("GET", "http://h/login", source="network", status=200)
+    store.add_api("GET", "http://h/robots.txt", source="document", status=200)
+    static = store.add_api("GET", "http://h/static/app.js", source="network", status=200)
+    static.category = "static"
+
+    enrich_store(store, authenticated=True)
+    by = {e.url_template: e for e in store.api_endpoints}
+    assert by["http://h/admin/users/{id}"].auth_required is True   # protected
+    assert by["http://h/login"].auth_required is False             # auth flow
+    assert by["http://h/robots.txt"].auth_required is False        # probe path
+    assert by["http://h/static/app.js"].auth_required is False     # static
+
+    # Unauthenticated run: only an actual 401/403 marks auth_required.
+    store2 = EndpointStore()
+    store2.add_api("GET", "http://h/admin/x", source="network", status=200)
+    store2.add_api("GET", "http://h/secret", source="network", status=403)
+    enrich_store(store2, authenticated=False)
+    by2 = {e.url_template: e for e in store2.api_endpoints}
+    assert by2["http://h/admin/x"].auth_required is False
+    assert by2["http://h/secret"].auth_required is True
+
+
 def test_enrich_endpoint_body_and_confidence_facets():
     """body_content_type/accepts_file come from the request CT; confidence from source."""
     store = EndpointStore()

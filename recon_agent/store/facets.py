@@ -27,6 +27,42 @@ _AUTH_STATUSES = {401, 403}
 # Source strength → confidence (network traffic is the strongest evidence).
 _SOURCE_CONFIDENCE = {"network": 1.0, "dom_attr": 0.6, "js_bundle": 0.3}
 
+# Public surface that stays reachable WITHOUT a session, so it must not be
+# flagged auth_required even on an authenticated run: the login/registration
+# flow itself, and the unauthenticated metadata/probe paths.
+_PUBLIC_PATH_HINTS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/logout",
+    "/register",
+    "/signup",
+    "/sign-up",
+    "/forgot",
+    "/reset-password",
+    "/password/reset",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/swagger",
+    "/openapi",
+    "/.well-known",
+    "/graphql",
+)
+
+
+def _looks_public(ep: ApiEndpoint) -> bool:
+    """True when an endpoint is part of the unauthenticated surface.
+
+    Used only to *exclude* clearly-public endpoints from the authenticated-run
+    auth_required heuristic — static assets, the login/registration flow, and the
+    metadata probe paths. Everything else discovered on an authenticated crawl is
+    assumed to sit behind the session.
+    """
+    if ep.category == "static":
+        return True
+    path = ep.url_template.split("?", 1)[0].split("#", 1)[0].lower()
+    return any(hint in path for hint in _PUBLIC_PATH_HINTS)
+
 
 def equiv_class(ep: ApiEndpoint) -> str:
     """Group key: same method + path template, ignoring query-param variations.
@@ -39,10 +75,18 @@ def equiv_class(ep: ApiEndpoint) -> str:
     return f"{ep.method.upper()} {base}"
 
 
-def enrich_endpoint(ep: ApiEndpoint) -> ApiEndpoint:
-    """Fill the handoff facets on one endpoint in place; return it."""
+def enrich_endpoint(ep: ApiEndpoint, *, authenticated: bool = False) -> ApiEndpoint:
+    """Fill the handoff facets on one endpoint in place; return it.
+
+    `authenticated` is True when the run held a valid session during the crawl.
+    In that case an endpoint that ISN'T part of the public surface is treated as
+    auth_required even without a 401/403 — because logged in, the app answers 200
+    where it would have answered 401/403 anonymously. Without this the whole
+    authenticated surface looks public and IDOR/authz checks get zero candidates.
+    """
     method = ep.method.upper()
-    ep.auth_required = bool(ep.status_codes & _AUTH_STATUSES)
+    saw_auth_status = bool(ep.status_codes & _AUTH_STATUSES)
+    ep.auth_required = saw_auth_status or (authenticated and not _looks_public(ep))
     ep.side_effect = (
         SIDE_EFFECT_MUTATING if method in _MUTATING_METHODS else SIDE_EFFECT_IDEMPOTENT
     )
@@ -68,10 +112,14 @@ def enrich_form(form: FormSpec) -> FormSpec:
     return form
 
 
-def enrich_store(store) -> None:
-    """Enrich every endpoint + form held by an EndpointStore (in place)."""
+def enrich_store(store, *, authenticated: bool = False) -> None:
+    """Enrich every endpoint + form held by an EndpointStore (in place).
+
+    `authenticated` reflects whether the crawl ran with a valid session, so
+    enrich_endpoint can infer auth_required for the logged-in surface.
+    """
     for ep in store.api_endpoints:
-        enrich_endpoint(ep)
+        enrich_endpoint(ep, authenticated=authenticated)
         # sibling_count needs the store's cardinality tracker (post-crawl it is
         # complete), so it's filled here rather than in the pure enrich_endpoint.
         example = ep.raw_examples[0] if ep.raw_examples else ep.url_template

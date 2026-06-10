@@ -619,7 +619,10 @@ class ReconOrchestrator:
         """Apply deterministic categories + handoff facets to the live store."""
         try:
             apply_rule_categories(self.store.api_endpoints)
-            enrich_store(self.store)
+            # When the run authenticated, the logged-in surface answers 200 where
+            # it would 401/403 anonymously — pass that so auth_required is inferred
+            # for the protected surface (otherwise IDOR/authz checks get nothing).
+            enrich_store(self.store, authenticated=self.authenticated)
         except Exception:
             log.exception("enrichment failed (continuing)")
 
