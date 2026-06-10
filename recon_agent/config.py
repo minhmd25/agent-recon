@@ -113,6 +113,7 @@ class ReconConfig(BaseModel):
     nav_timeout_ms: int = 15_000
     networkidle_ms: int = 2_000       # quiet window to consider a route "settled"
     output_dir: str = "./recon_output"
+    output_per_run: bool = True       # write each run into a timestamped subfolder
     stop_after_phase: int | None = None   # for testing individual phases
 
     @field_validator("target_url")

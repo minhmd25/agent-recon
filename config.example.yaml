@@ -4,12 +4,13 @@
 # Experimental mode: full-feature by default. Everything below is OPTIONAL — the
 # only required field is target_url. Uncomment to tighten behavior.
 
-target_url: "https://elearning-ptscmc.vnresource.net/login/index.php?loginredirect=1"
+target_url: "https://elearning-ptscmc.vnresource.net/"
 
 headless: false            # set false to watch the browser
 # nav_timeout_ms: 15000
 # networkidle_ms: 2000      # quiet window before a route is "settled"
 # output_dir: "./recon_output"
+# output_per_run: true      # write each run into a timestamped subfolder (set false to overwrite in output_dir)
 # stop_after_phase: null    # 0=boot 1=passive 2=crawl 3=agent (for debugging)
 
 scope:
@@ -18,7 +19,7 @@ scope:
   respect_robots: false     # experimental: ignore robots by default
 
 safety:
-  safe_mode: false          # true => destructive deny-list + idempotent-only forms
+  safe_mode: true         # true => destructive deny-list + idempotent-only forms
   # rate_limit_rps: null    # e.g. 5 to throttle; null = no throttle
   submit_mutating_forms: true   # aggressive default
   require_auth: false

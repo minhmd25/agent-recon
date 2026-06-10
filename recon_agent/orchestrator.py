@@ -14,6 +14,7 @@ only ever touched in Phase 3 (and on-demand form fills during Phase 2 via the ho
 
 from __future__ import annotations
 
+import os
 from datetime import UTC
 from urllib.parse import urljoin
 
@@ -320,7 +321,12 @@ class ReconOrchestrator:
         await self.engine.stop()
         meta = self._build_meta()
         export = self.store.export()
-        json_path, md_path = write_reports(self.store, self.config, meta, self.config.output_dir)
+        out_dir = self.config.output_dir
+        if self.config.output_per_run:
+            from datetime import datetime
+            stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+            out_dir = os.path.join(out_dir, stamp)
+        json_path, md_path = write_reports(self.store, self.config, meta, out_dir)
         log.info("report written: %s", md_path)
         return {
             "export": export,
