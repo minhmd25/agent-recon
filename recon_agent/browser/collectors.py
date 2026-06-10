@@ -78,6 +78,7 @@ class NetworkCollector:
                 resource_type=rtype,
                 source="network",
                 param_names=_param_names(url, request.post_data),
+                content_type=request.headers.get("content-type"),
             )
         except Exception:
             # Never let a collector error break navigation.

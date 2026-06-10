@@ -22,6 +22,20 @@ from .normalize import normalize_url, template_path
 log = get_logger("net")
 
 
+def _body_content_type(content_type: str | None) -> str:
+    """Normalize a request Content-Type header to json | form | multipart | ''."""
+    if not content_type:
+        return ""
+    ct = content_type.split(";", 1)[0].strip().lower()
+    if ct == "application/json" or ct.endswith("+json"):
+        return "json"
+    if ct == "multipart/form-data":
+        return "multipart"
+    if ct == "application/x-www-form-urlencoded":
+        return "form"
+    return ""
+
+
 class EndpointStore:
     def __init__(self, max_distinct_per_segment: int = 12, spa_hash_routing: bool = True):
         self._api: dict[str, ApiEndpoint] = {}
@@ -61,6 +75,19 @@ class EndpointStore:
             prefix = prefix.rstrip("/") + "/" + seg
         return counts
 
+    def max_sibling_count(self, url: str) -> int:
+        """Largest distinct-value count seen at any segment of this URL's path.
+
+        A high value means this endpoint sits at a high-cardinality position (a
+        listing of ids/slugs), i.e. it has many sibling variants — the handoff
+        annotates "applies to N variants" from this. Read-only; no recording.
+        """
+        from urllib.parse import urlparse
+
+        path = urlparse(url).path
+        counts = self._sibling_counts_for(path)
+        return max(counts.values(), default=0)
+
     def _normalize(self, url: str) -> str:
         path = urlparse(url).path
         self._record_segments(path)
@@ -83,6 +110,7 @@ class EndpointStore:
         status: int | None = None,
         source: str = "network",
         param_names: tuple[str, ...] = (),
+        content_type: str | None = None,
     ) -> ApiEndpoint:
         template_url = self._normalize(url)
         # Derive param_names deterministically so the dedup key is independent of
@@ -102,6 +130,7 @@ class EndpointStore:
             resource_type=resource_type,
             status_codes={status} if status is not None else set(),
             source=source,
+            body_content_type=_body_content_type(content_type),
         )
         existing = self._api.get(ep.key())
         if existing:
@@ -119,6 +148,10 @@ class EndpointStore:
             if ep.method == method.upper() and ep.url_template == template_url:
                 ep.status_codes.add(status)
                 return
+
+    def api_keys(self) -> set[str]:
+        """Snapshot of current ApiEndpoint keys (for trigger-edge diffing)."""
+        return set(self._api.keys())
 
     # ---- UI routes -----------------------------------------------------------
 
@@ -166,6 +199,31 @@ class EndpointStore:
         # read-only pass. Re-recording the same segments is idempotent (sets),
         # so calling _route_template is safe here too.
         return self._route_template(path) in self._routes
+
+    def record_triggers(self, route_template: str, endpoint_keys: set[str]) -> None:
+        """Attach the API endpoints fired while on `route_template` to its route.
+
+        This is the `route → triggers → endpoint` edge (KE_HOACH §B.3): no
+        backend can rebuild an edge that wasn't recorded at crawl time. Keys are
+        ApiEndpoint.key()s; deduped and order-stable.
+        """
+        route = self._routes.get(route_template)
+        if route is None or not endpoint_keys:
+            return
+        existing = set(route.triggers)
+        for k in sorted(endpoint_keys):
+            if k not in existing:
+                route.triggers.append(k)
+                existing.add(k)
+
+    def record_triggers_for_path(self, path: str, endpoint_keys: set[str]) -> None:
+        """Record trigger edges for a raw route path (templates it first).
+
+        No-op if the path doesn't correspond to a stored UiRoute (e.g. a plain
+        full-page target that was never recorded as an SPA route) — honest, not
+        wrong: we only edge routes we actually track.
+        """
+        self.record_triggers(self._route_template(path), endpoint_keys)
 
     # ---- Forms ---------------------------------------------------------------
 

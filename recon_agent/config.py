@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -64,6 +65,26 @@ class AuthConfig(BaseModel):
     success_url_contains: str | None = None
     success_text: str | None = None
     failure_text: str | None = None
+
+    # --- agent-driven login (plan KE_HOACH §A) ------------------------------
+    # Extra credential values the agent maps onto non-standard login fields:
+    # tenant/company dropdowns, domain, customer code, etc. The agent decides
+    # which form control each value belongs to. e.g. {"tenant": "Công ty A"}.
+    extra_fields: dict[str, str] = Field(default_factory=dict)
+    # When to let the LLM plan the login instead of the deterministic path:
+    #   auto  -> deterministic only for a trivial user+pass+submit form; the
+    #            agent handles anything else (extra fields, <select>, multi-step)
+    #            and is also used as a fallback when the deterministic try fails.
+    #   always-> always plan with the agent (skip the deterministic fast-path).
+    #   never -> deterministic only (legacy behaviour; never call the LLM).
+    login_mode: Literal["auto", "always", "never"] = "auto"
+    # Persisted Playwright storage_state (cookies + localStorage). When set and
+    # the file exists, the browser starts from it and login is skipped if the
+    # session is still valid; after a fresh login the state is written back here.
+    storage_state_path: str | None = None
+    # Bounds for the agent login loop so a planner can never spin forever.
+    login_max_steps: int = 6          # max execute→verify rounds (multi-step)
+    login_max_llm_calls: int = 3      # max planner calls for one login
 
 
 class BudgetConfig(BaseModel):

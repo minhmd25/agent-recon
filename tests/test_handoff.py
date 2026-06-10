@@ -1,0 +1,218 @@
+"""Tests for the OWASP-checklist handoff layer (plan KE_HOACH §B).
+
+Covers the deterministic facet enrichment, the catalog builder + ReconCatalog
+accessor, the workplan adapter (incl. the restricted predicate evaluator), and an
+end-to-end check that a --no-llm crawl still produces categorized, faceted
+artifacts that load and query.
+"""
+
+import os
+
+import pytest
+
+from recon_agent.agent.classifier import apply_rule_categories
+from recon_agent.config import LLMConfig, ReconConfig
+from recon_agent.handoff.catalog import ReconCatalog, build_catalog
+from recon_agent.handoff.planner import _eval_predicate, build_workplan, load_rules
+from recon_agent.orchestrator import ReconOrchestrator
+from recon_agent.store.endpoint_store import EndpointStore
+from recon_agent.store.facets import enrich_endpoint, enrich_store
+from recon_agent.store.models import ApiEndpoint
+from tests.fixtures.server import FixtureServer
+
+# --- facets --------------------------------------------------------------------
+
+
+def test_enrich_endpoint_derives_facets():
+    ep = ApiEndpoint(
+        method="post",
+        url_template="http://h/api/users/{id}",
+        param_names=("name",),
+        status_codes={403, 200},
+    )
+    enrich_endpoint(ep)
+    assert ep.auth_required is True            # 403 seen
+    assert ep.side_effect == "mutating"        # POST
+    assert ep.has_path_params is True
+    assert ep.path_param_types == ("id",)
+    assert ep.accepts_body is True
+    assert ep.equiv_class == "POST http://h/api/users/{id}"
+
+    get_ep = ApiEndpoint(method="get", url_template="http://h/api/list", status_codes={200})
+    enrich_endpoint(get_ep)
+    assert get_ep.side_effect == "idempotent"
+    assert get_ep.auth_required is False
+    assert get_ep.has_path_params is False
+    assert get_ep.accepts_body is False
+
+
+def test_enrich_endpoint_body_and_confidence_facets():
+    """body_content_type/accepts_file come from the request CT; confidence from source."""
+    store = EndpointStore()
+    store.add_api("POST", "http://h/api/upload", source="network",
+                  content_type="multipart/form-data; boundary=x")
+    store.add_api("POST", "http://h/api/save", source="network",
+                  content_type="application/json")
+    store.add_api("GET", "http://h/guessed", source="js_bundle")
+    enrich_store(store)
+    by_tmpl = {e.url_template: e for e in store.api_endpoints}
+
+    upload = by_tmpl["http://h/api/upload"]
+    assert upload.body_content_type == "multipart"
+    assert upload.accepts_file is True
+    assert upload.confidence == 1.0           # network = strongest
+
+    save = by_tmpl["http://h/api/save"]
+    assert save.body_content_type == "json"
+    assert save.accepts_file is False
+
+    guessed = by_tmpl["http://h/guessed"]
+    assert guessed.confidence < 1.0           # js_bundle = weaker evidence
+
+
+def test_apply_rule_categories_and_enrich_run_offline():
+    """The deterministic category + facet pass works without any LLM (the fix for
+    the 'category=null' gap on --no-llm runs)."""
+    store = EndpointStore()
+    store.add_api("POST", "http://h/api/auth/login", source="network")
+    store.add_api("GET", "http://h/api/admin/roles", source="network")
+    store.add_api("GET", "http://h/api/items/42", source="network")
+
+    n = apply_rule_categories(store.api_endpoints)
+    enrich_store(store)
+
+    cats = {e.url_template: e.category for e in store.api_endpoints}
+    assert n >= 2  # auth + admin recognised by rules
+    assert cats["http://h/api/auth/login"] == "auth"
+    assert any(e.has_path_params for e in store.api_endpoints)  # /items/{id}
+
+
+# --- catalog + accessor --------------------------------------------------------
+
+
+def test_build_catalog_groups_equiv_and_counts():
+    catalog = build_catalog(_sample_catalog_export(), {})
+    cat = ReconCatalog(catalog)
+    # /search?q= and /search?q=&sort= collapse into one equiv class
+    classes = catalog["equiv_classes"]
+    search_classes = [k for k in classes if "/api/search" in k]
+    assert search_classes and len(classes[search_classes[0]]) == 2
+    assert cat.counts()["endpoints"] == 3
+    # facet search
+    mutating = cat.search(mutating=True)
+    assert mutating and all(e["side_effect"] == "mutating" for e in mutating)
+
+
+def _sample_catalog_export() -> dict:
+    store = EndpointStore()
+    store.add_api("GET", "http://h/api/search?q=1", source="network")
+    store.add_api("GET", "http://h/api/search?q=1&sort=2", source="network")
+    store.add_api("DELETE", "http://h/api/users/7", source="network")
+    apply_rule_categories(store.api_endpoints)
+    enrich_store(store)
+    return store.export()
+
+
+def test_reconcatalog_search_filters():
+    cat = ReconCatalog(build_catalog(_sample_catalog_export(), {}))
+    assert cat.search(has_path_params=True)  # /users/{id}
+    assert cat.search(method="GET")
+    assert cat.search(category="nonexistent") == []
+
+
+def test_route_trigger_edges_emitted_in_catalog():
+    """route → triggers → endpoint edges flow from recorded triggers (KE_HOACH §B.3)."""
+    store = EndpointStore()
+    ep = store.add_api("GET", "http://h/api/items", source="network")
+    store.add_route("/dashboard", discovered_via="link")
+    store.record_triggers_for_path("/dashboard", {ep.key()})
+    enrich_store(store)
+
+    cat = ReconCatalog(build_catalog(store.export(), {}))
+    trigger_edges = cat.edges(rel="triggers")
+    assert trigger_edges, "expected a route→endpoint trigger edge"
+    assert trigger_edges[0]["dst_key"] == ep.key().rstrip()
+    # the resolved accessor returns the triggered endpoint
+    triggered = cat.triggered_by(trigger_edges[0]["src_key"])
+    assert triggered and triggered[0]["url_template"] == "http://h/api/items"
+
+
+# --- predicate evaluator -------------------------------------------------------
+
+
+def test_predicate_evaluator_handles_facets_and_blocks_code():
+    env = {"has_path_params": True, "auth_required": True, "category": "admin",
+           "side_effect": "mutating", "param_names": ["q"]}
+    assert _eval_predicate("has_path_params and auth_required", env) is True
+    assert _eval_predicate("category == 'admin'", env) is True
+    assert _eval_predicate("category == 'user'", env) is False
+    assert _eval_predicate("category in ['admin', 'user']", env) is True
+    assert _eval_predicate("param_names", env) is True       # truthy list
+    assert _eval_predicate("", env) is True                  # empty => match all
+    # anything beyond names/bools/compares/literals is rejected (returns False).
+    assert _eval_predicate("__import__('os').system('x')", env) is False
+    assert _eval_predicate("ep.__class__", env) is False
+
+
+# --- workplan ------------------------------------------------------------------
+
+
+def test_build_workplan_selects_caps_and_host_scope():
+    cat = ReconCatalog(build_catalog(_sample_catalog_export(), {"cookies": [{"name": "s"}]}))
+    rules = {
+        "WSTG-HOST": {"scope": "host", "note": "tls"},
+        "WSTG-SQLI": {"scope": "endpoint", "where": "param_names", "cap_per": "equiv_class"},
+        "WSTG-CSRF": {"scope": "endpoint", "where": "mutating and cookie_auth"},
+        "WSTG-NONE": {"scope": "endpoint", "where": "category == 'doesnotexist'"},
+    }
+    plan = build_workplan(cat, rules)
+
+    assert plan["WSTG-HOST"]["targets"] == [{"key": "HOST", "reason": "target-level check"}]
+    # the two /search variants share an equiv class -> capped to one representative
+    sqli_keys = [t["key"] for t in plan["WSTG-SQLI"]["targets"]]
+    assert sum("/api/search" in k for k in sqli_keys) == 1
+    # CSRF: DELETE endpoint + cookie auth present
+    assert any("DELETE" in t["key"] for t in plan["WSTG-CSRF"]["targets"])
+    assert plan["WSTG-NONE"]["targets"] == []
+
+
+def test_default_wstg_map_is_loadable_and_builds():
+    rules = load_rules()
+    assert "WSTG-INPV-05" in rules
+    cat = ReconCatalog(build_catalog(_sample_catalog_export(), {}))
+    plan = build_workplan(cat, rules)
+    assert "WSTG-INPV-05" in plan
+    # every rule produced an entry
+    assert set(plan.keys()) == set(rules.keys())
+
+
+# --- end to end ----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_handoff_artifacts_written_with_llm_off(tmp_path):
+    with FixtureServer() as server:
+        config = ReconConfig(target_url=server.base_url, output_dir=str(tmp_path))
+        config.llm = LLMConfig(enabled=False)
+        config.headless = True
+        config.budget.max_pages = 20
+        config.networkidle_ms = 1000
+        orch = ReconOrchestrator(config)
+        result = await orch.run()
+        run_dir = orch.config.output_dir
+
+    eps = result["export"]["api_endpoints"]
+    assert eps, "fixture crawl should discover endpoints"
+    # facets present on every endpoint even with the LLM disabled.
+    for e in eps:
+        assert "auth_required" in e and "side_effect" in e and "equiv_class" in e
+
+    # all three handoff artifacts exist.
+    for name in ("target_profile.json", "catalog.json", "workplan.json"):
+        assert os.path.exists(os.path.join(run_dir, name)), f"missing {name}"
+
+    # the accessor loads and answers a purpose query + a workplan slice.
+    cat = ReconCatalog.load(run_dir)
+    assert cat.counts()["endpoints"] == len(eps)
+    assert isinstance(cat.workplan("WSTG-INPV-05"), list)
+    assert "WSTG-CONF-07" in cat.toc()["wstg_items"]

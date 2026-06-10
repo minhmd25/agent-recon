@@ -30,12 +30,14 @@ from .browser.auth import perform_login
 from .browser.engine import PlaywrightEngine
 from .browser.spa_nav import QUEUE_LOG_NAME, SpaNavigator
 from .config import ReconConfig
+from .handoff.target_profile import build_target_profile
 from .logsetup import get_logger
 from .report.exporter import write_reports
 from .safety.guards import is_logout
 from .safety.rate_limit import RateLimiter
 from .safety.scope import ScopeGuard
 from .store.endpoint_store import EndpointStore
+from .store.facets import enrich_store
 from .store.models import (
     SIDE_EFFECT_IDEMPOTENT,
     ActionLog,
@@ -93,6 +95,8 @@ class ReconOrchestrator:
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
         self._post_login_url: str | None = None
+        # Host-level facts for the OWASP-checklist handoff (built in Phase 1).
+        self._target_profile: dict = {}
 
     async def run(self) -> dict:
         self._ensure_queue_log_file()
@@ -138,7 +142,9 @@ class ReconOrchestrator:
         if self.config.auth.enabled:
             log.info("phase 0: authenticating as %s", self.config.auth.username)
             try:
-                self.authenticated = await perform_login(self.engine, self.config.auth)
+                self.authenticated = await perform_login(
+                    self.engine, self.config.auth, self.llm
+                )
                 if self.authenticated:
                     # Remember the landing page so Phase 2 explores it too.
                     landing = self.engine.page.url
@@ -169,6 +175,15 @@ class ReconOrchestrator:
         )
         if robots:
             self.scope.set_robots(robots)
+
+        # Host-level profile for the handoff (serves the host-level WSTG items
+        # without touching the endpoint list). Best-effort; never breaks the run.
+        try:
+            self._target_profile = await build_target_profile(
+                self.engine, self.config, robots_present=bool(robots)
+            )
+        except Exception:
+            log.exception("phase 1: target profile build failed (continuing)")
 
         # probe common doc/config paths
         found_paths = 0
@@ -581,9 +596,14 @@ class ReconOrchestrator:
     async def _finish(self, *, status: str = "completed",
                       error: BaseException | None = None) -> dict:
         await self.engine.stop()
+        # Deterministic enrichment runs ALWAYS (even --no-llm / early stop) so the
+        # report + handoff always carry rule categories and facets — this is what
+        # fixes the "category=null / no facets" gap that forced re-reads downstream.
+        self._enrich_store()
         meta = self._build_meta(status=status, error=error)
         export = self.store.export()
         json_path, md_path = write_reports(self.store, self.config, meta, self.config.output_dir)
+        self._write_handoff_artifacts(export)
         self._finished = True
         log.info("%s report written: %s",
                  "partial" if status != "completed" else "final", md_path)
@@ -594,6 +614,43 @@ class ReconOrchestrator:
             "md_path": md_path,
             "log_path": meta["log_path"],
         }
+
+    def _enrich_store(self) -> None:
+        """Apply deterministic categories + handoff facets to the live store."""
+        try:
+            apply_rule_categories(self.store.api_endpoints)
+            enrich_store(self.store)
+        except Exception:
+            log.exception("enrichment failed (continuing)")
+
+    def _write_handoff_artifacts(self, export: dict) -> None:
+        """Write target_profile.json / catalog.json / workplan.json (KE_HOACH §B).
+
+        Best-effort: a failure here never breaks the canonical report.
+        """
+        try:
+            from .handoff.catalog import ReconCatalog, build_catalog
+            from .handoff.planner import build_workplan, load_rules
+
+            out = self.config.output_dir
+            self._dump_json(os.path.join(out, "target_profile.json"), self._target_profile)
+
+            catalog_dict = build_catalog(export, self._target_profile)
+            self._dump_json(os.path.join(out, "catalog.json"), catalog_dict)
+
+            workplan = build_workplan(ReconCatalog(catalog_dict), load_rules())
+            self._dump_json(os.path.join(out, "workplan.json"), workplan)
+
+            log.info("handoff: catalog.json (%d endpoints, %d forms), workplan.json (%d WSTG items)",
+                     catalog_dict["counts"]["endpoints"], catalog_dict["counts"]["forms"],
+                     len(workplan))
+        except Exception:
+            log.exception("handoff artifact write failed (continuing)")
+
+    @staticmethod
+    def _dump_json(path: str, data: object) -> None:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
 
     async def _finish_after_failure(self, status: str, error: BaseException) -> None:
         if self._finished:

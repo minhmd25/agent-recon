@@ -32,6 +32,22 @@ class ApiEndpoint:
     source: str = "network"           # network | js_bundle | dom_attr
     category: str | None = None       # filled later by the LLM classifier
 
+    # --- handoff facets (plan KE_HOACH §B) ----------------------------------
+    # Neutral, OWASP-agnostic attributes derived deterministically by
+    # store.facets.enrich_endpoint. The OWASP-checklist phase filters on these
+    # to pull only the candidates relevant to each WSTG item (never re-scanning
+    # the whole list). Defaults are safe so an un-enriched endpoint still exports.
+    auth_required: bool = False       # saw 401/403 -> sits behind auth
+    side_effect: str = "idempotent"   # idempotent (GET/HEAD) | mutating (POST/...)
+    has_path_params: bool = False     # template carries {id}/{uuid}/{slug}/...
+    path_param_types: tuple[str, ...] = ()   # which placeholders appear
+    accepts_body: bool = False        # mutating method or non-GET with body keys
+    body_content_type: str = ""       # json | form | multipart (from request body)
+    accepts_file: bool = False        # multipart body carrying a file -> upload test
+    equiv_class: str = ""             # "METHOD url_template" — groups param variants
+    sibling_count: int = 0            # distinct variants seen at this template (trap-aware)
+    confidence: float = 1.0           # 0..1 derived from `source` strength
+
     def key(self) -> str:
         return f"{self.method.upper()} {self.url_template} {','.join(self.param_names)}"
 
@@ -50,6 +66,9 @@ class ApiEndpoint:
         # Keep the strongest-evidence source label.
         if self._SOURCE_RANK.get(other.source, 0) > self._SOURCE_RANK.get(self.source, 0):
             self.source = other.source
+        # A concrete request body content-type is stronger evidence than none.
+        if other.body_content_type and not self.body_content_type:
+            self.body_content_type = other.body_content_type
         if self.category is None and other.category is not None:
             self.category = other.category
 
@@ -87,6 +106,7 @@ class FormSpec:
     submitted: bool = False           # did we actually submit it?
     skip_reason: str | None = None    # why we did NOT submit (if applicable)
     filled_by: str = "none"           # none | heuristic | llm
+    accepts_file: bool = False        # has a file input -> upload-test candidate
 
     def key(self) -> str:
         names = ",".join(

@@ -1,0 +1,105 @@
+# OWASP WSTG → recon-facet selectors (plan KE_HOACH §B.6).
+#
+# This file is the ONLY place that knows about the OWASP taxonomy. The recon
+# facets it references (auth_required, side_effect, has_path_params, ...) are
+# neutral — swap to a different checklist by editing this file, never the recon.
+#
+# Per item:
+#   scope:   host | surface | endpoint | flow   (tier; host needs no endpoints)
+#   source:  endpoints | forms                  (default endpoints)
+#   where:   restricted boolean over facets     (omit for host scope)
+#   cap_per: equiv_class                         (1 representative per handler)
+#   priority_categories: [..]                    (rank these first)
+#   note:    human label
+#
+# Facet vocabulary: method, category, auth_required, side_effect, mutating,
+# has_path_params, accepts_body, accepts_file (forms), param_names, cookie_auth.
+
+# ---- Tier 0: host-level (only the Target Profile is needed) ------------------
+WSTG-INFO-08: {scope: host, note: "Fingerprint web application framework"}
+WSTG-CONF-06: {scope: host, note: "Test HTTP methods"}
+WSTG-CONF-07: {scope: host, note: "HTTP Strict Transport Security"}
+WSTG-SESS-02: {scope: host, note: "Cookie attributes (Secure/HttpOnly/SameSite)"}
+WSTG-CRYP-01: {scope: host, note: "Weak transport layer security"}
+WSTG-CRYP-03: {scope: host, note: "Sensitive info over unencrypted channels"}
+WSTG-CLNT-07: {scope: host, note: "Cross-Origin Resource Sharing (CORS)"}
+WSTG-CLNT-09: {scope: host, note: "Clickjacking (X-Frame-Options/CSP)"}
+WSTG-ERRH-01: {scope: host, note: "Improper error handling"}
+
+# ---- Tier 1: surface (filter the catalog by facet) --------------------------
+WSTG-INFO-06:
+  scope: surface
+  where: ""                       # every endpoint + form is an entry point
+  note: "Identify application entry points"
+WSTG-CONF-05:
+  scope: surface
+  where: "category == 'admin'"
+  note: "Enumerate admin interfaces"
+WSTG-IDNT-02:
+  scope: surface
+  where: "category == 'auth'"
+  note: "User registration / identity process"
+
+# ---- Tier 1/flow: authentication --------------------------------------------
+WSTG-ATHN-03:
+  scope: flow
+  where: "category == 'auth'"
+  note: "Weak lock-out mechanism (login)"
+WSTG-ATHN-04:
+  scope: flow
+  where: "category == 'auth'"
+  note: "Bypassing authentication schema"
+
+# ---- Tier 1: authorization / access control ---------------------------------
+WSTG-ATHZ-02:
+  scope: endpoint
+  where: "auth_required"
+  cap_per: equiv_class
+  priority_categories: [admin, user, crud]
+  note: "Bypassing authorization schema"
+WSTG-ATHZ-04:
+  scope: endpoint
+  where: "has_path_params and auth_required"
+  cap_per: equiv_class
+  priority_categories: [user, crud, admin]
+  note: "Insecure Direct Object References (IDOR/BOLA)"
+WSTG-ATHZ-01:
+  scope: endpoint
+  where: "'slug' in path_param_types or 'hash' in path_param_types"
+  cap_per: equiv_class
+  note: "Directory traversal / file include candidates"
+
+# ---- Tier 2: input validation (test 1 representative per handler) ------------
+WSTG-INPV-05:
+  scope: endpoint
+  where: "param_names"
+  cap_per: equiv_class
+  priority_categories: [crud, admin, user]
+  note: "SQL injection"
+WSTG-INPV-01:
+  scope: endpoint
+  where: "accepts_body or param_names"
+  cap_per: equiv_class
+  note: "Reflected XSS"
+WSTG-INPV-19:
+  scope: endpoint
+  where: "param_names and category == 'file'"
+  cap_per: equiv_class
+  note: "Server-Side Request Forgery candidates"
+
+# ---- Tier 2/3: session, CSRF, business logic, upload ------------------------
+WSTG-SESS-05:
+  scope: endpoint
+  where: "mutating and cookie_auth"
+  cap_per: equiv_class
+  note: "Cross-Site Request Forgery (state-changing + cookie auth)"
+WSTG-BUSL-09:
+  scope: endpoint
+  source: forms
+  where: "accepts_file"
+  note: "Upload of malicious / unexpected files"
+WSTG-APIT-01:
+  scope: endpoint
+  where: "mutating and accepts_body"
+  cap_per: equiv_class
+  note: "API testing (mass assignment / body-accepting endpoints)"

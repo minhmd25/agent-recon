@@ -38,6 +38,56 @@ _LOGIN_HTML = """<!doctype html><html><head><title>Login</title></head><body>
 </form>
 </body></html>"""
 
+# Multi-tenant login: a required company/tenant <select> the deterministic path
+# cannot fill (it would pick the empty first option). Session only granted when
+# tenant == "acme", so a passing login proves the agent set the dropdown.
+_LOGIN_TENANT_HTML = """<!doctype html><html><head><title>Login</title></head><body>
+<h1>Sign in</h1>
+<form id="loginform" action="/login-tenant" method="post">
+  <input name="username" type="text" placeholder="username" />
+  <input name="password" type="password" placeholder="password" />
+  <select name="tenant" required>
+    <option value="">-- choose company --</option>
+    <option value="acme">Acme Corp</option>
+    <option value="globex">Globex</option>
+  </select>
+  <button type="submit">Log in</button>
+</form>
+</body></html>"""
+
+# Login that demands a one-time code (a second factor we cannot supply) — the
+# agent must DETECT and STOP rather than submit a bogus OTP.
+_LOGIN_MFA_HTML = """<!doctype html><html><head><title>Login</title></head><body>
+<h1>Sign in</h1>
+<form id="loginform" action="/login-mfa" method="post">
+  <input name="username" type="text" placeholder="username" />
+  <input name="password" type="password" placeholder="password" />
+  <input name="otp" type="text" placeholder="One-time verification code" />
+  <button type="submit">Log in</button>
+</form>
+</body></html>"""
+
+# Two-step login (email → Next → password), the Google/Microsoft pattern. Step 1
+# shows only an email field; submitting it reveals the password screen. The
+# deterministic path (which needs a password field up front) cannot do this — the
+# agent must plan step 1, re-read the DOM, then plan step 2.
+_LOGIN_2STEP_EMAIL_HTML = """<!doctype html><html><head><title>Login</title></head><body>
+<h1>Sign in</h1>
+<form id="loginform" action="/login-2step" method="post">
+  <input name="username" type="text" placeholder="email" />
+  <button type="submit">Next</button>
+</form>
+</body></html>"""
+
+_LOGIN_2STEP_PASS_HTML = """<!doctype html><html><head><title>Login</title></head><body>
+<h1>Enter password</h1>
+<form id="loginform" action="/login-2step" method="post">
+  <input name="username" type="hidden" value="alice" />
+  <input name="password" type="password" placeholder="password" />
+  <button type="submit">Log in</button>
+</form>
+</body></html>"""
+
 
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silence
@@ -58,13 +108,35 @@ class _Handler(BaseHTTPRequestHandler):
         cookie = self.headers.get("Cookie", "")
         return f"{_SESSION_COOKIE}={_SESSION_VALUE}" in cookie
 
+    def _redirect(self, location: str, set_cookie: str | None = None) -> None:
+        self.send_response(302)
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
+        self.send_header("Location", location)
+        self.end_headers()
+
+    def _grant_cookie(self) -> str:
+        return f"{_SESSION_COOKIE}={_SESSION_VALUE}; Path=/"
+
     # --- GET ------------------------------------------------------------------
 
     def do_GET(self):
         path = self.path.split("?")[0]
 
+        # A live session redirects away from any login page — this is what lets a
+        # reused storage_state be detected as "already logged in".
+        if path in ("/login", "/login-tenant", "/login-mfa", "/login-2step") and self._is_authed():
+            return self._redirect("/dashboard-secret")
+
         if path == "/login":
             return self._send(200, _LOGIN_HTML.encode(), "text/html")
+        if path == "/login-tenant":
+            return self._send(200, _LOGIN_TENANT_HTML.encode(), "text/html")
+        if path == "/login-mfa":
+            return self._send(200, _LOGIN_MFA_HTML.encode(), "text/html")
+        if path == "/login-2step":
+            # Step 1: only the email field is shown until "Next" is submitted.
+            return self._send(200, _LOGIN_2STEP_EMAIL_HTML.encode(), "text/html")
 
         if path == "/static/app.js":
             body = (_SPA_DIR / "app.js").read_bytes()
@@ -102,23 +174,41 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
 
-        if path == "/login":
+        if path == "/login-2step":
+            # Step 1 (email only) → re-render with the password screen. Step 2
+            # (password present) → grant the session on correct creds.
+            self.server.login_post_count = getattr(self.server, "login_post_count", 0) + 1
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            raw = self.rfile.read(length).decode() if length else ""
+            form = parse_qs(raw)
+            user = (form.get("username") or [""])[0]
+            pw = (form.get("password") or [None])[0]
+            if pw is None:
+                # email submitted; advance to the password screen
+                return self._send(200, _LOGIN_2STEP_PASS_HTML.encode(), "text/html")
+            if user == _VALID_USER and pw == _VALID_PASS:
+                return self._redirect("/dashboard-secret", set_cookie=self._grant_cookie())
+            return self._send(200,
+                              b"<!doctype html><html><body>Invalid credentials"
+                              b"</body></html>", "text/html")
+
+        if path in ("/login", "/login-tenant", "/login-mfa"):
+            # Count every login submission so tests can assert a reused session
+            # skipped the form entirely.
+            self.server.login_post_count = getattr(self.server, "login_post_count", 0) + 1
             length = int(self.headers.get("Content-Length", 0) or 0)
             raw = self.rfile.read(length).decode() if length else ""
             form = parse_qs(raw)
             user = (form.get("username") or [""])[0]
             pw = (form.get("password") or [""])[0]
-            if user == _VALID_USER and pw == _VALID_PASS:
-                # set cookie + redirect to the (now-visible) secret dashboard
-                self.send_response(302)
-                self.send_header(
-                    "Set-Cookie",
-                    f"{_SESSION_COOKIE}={_SESSION_VALUE}; Path=/",
-                )
-                self.send_header("Location", "/dashboard-secret")
-                self.end_headers()
-                return
-            # bad creds
+            tenant = (form.get("tenant") or [""])[0]
+            ok_creds = user == _VALID_USER and pw == _VALID_PASS
+            # The tenant variant additionally requires the right company picked.
+            if path == "/login-tenant":
+                ok_creds = ok_creds and tenant == "acme"
+            if ok_creds:
+                return self._redirect("/dashboard-secret", set_cookie=self._grant_cookie())
+            # bad creds / missing tenant
             return self._send(200,
                               b"<!doctype html><html><body>Invalid credentials"
                               b'<form action="/login" method="post">'
@@ -135,12 +225,18 @@ class _Handler(BaseHTTPRequestHandler):
 class FixtureServer:
     def __init__(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.login_post_count = 0
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def login_post_count(self) -> int:
+        """How many times a login form was POSTed (for session-reuse tests)."""
+        return getattr(self.httpd, "login_post_count", 0)
 
     def __enter__(self) -> FixtureServer:
         self.thread.start()

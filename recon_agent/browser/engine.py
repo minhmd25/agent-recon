@@ -34,11 +34,21 @@ class PlaywrightEngine:
         self._context = None
         self.page = None
         self.collector = NetworkCollector(store, scope)
+        # True once a persisted auth session (storage_state) was loaded at start,
+        # so auth.perform_login can try to reuse it instead of logging in again.
+        self.storage_state_loaded = False
 
     async def start(self) -> None:
         self._pw = await async_playwright().start()
         self._browser = await self._pw.chromium.launch(headless=self.config.headless)
-        self._context = await self._browser.new_context(ignore_https_errors=True)
+        context_kwargs: dict = {"ignore_https_errors": True}
+        # Resume from a persisted authenticated session when one exists.
+        ss_path = self.config.auth.storage_state_path
+        if ss_path and Path(ss_path).exists():
+            context_kwargs["storage_state"] = ss_path
+            self.storage_state_loaded = True
+            log.info("engine: loading saved storage_state from %s", ss_path)
+        self._context = await self._browser.new_context(**context_kwargs)
 
         # Inject history/fetch/XHR/WebSocket hooks BEFORE any page script runs.
         if _INIT_SCRIPT_PATH.exists():
@@ -122,6 +132,13 @@ class PlaywrightEngine:
             # networkidle can time out on long-polling apps; that's fine.
             pass
 
+    async def save_storage_state(self, path: str) -> None:
+        """Persist cookies + localStorage so a later run can skip login."""
+        parent = Path(path).parent
+        if parent and not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
+        await self._context.storage_state(path=path)
+
     async def fetch_text(self, url: str) -> str | None:
         """Fetch a resource as text via the page context (for robots/JS bundles)."""
         try:
@@ -131,6 +148,21 @@ class PlaywrightEngine:
         except Exception:
             return None
         return None
+
+    async def fetch_meta(self, url: str) -> dict | None:
+        """Fetch a URL and return {status, headers} (for the Target Profile)."""
+        try:
+            resp = await self._context.request.get(url)
+            return {"status": resp.status, "headers": dict(resp.headers)}
+        except Exception:
+            return None
+
+    async def cookies(self) -> list[dict]:
+        """Current context cookies (name/secure/httpOnly/sameSite for the profile)."""
+        try:
+            return await self._context.cookies()
+        except Exception:
+            return []
 
     async def stop(self) -> None:
         for closer in (self._context, self._browser):

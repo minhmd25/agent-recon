@@ -71,6 +71,17 @@ def build_config(args: argparse.Namespace) -> ReconConfig:
     if args.login_url:
         config.auth.login_url = args.login_url
         config.auth.enabled = True
+    if args.auth_field:
+        for pair in args.auth_field:
+            key, sep, value = pair.partition("=")
+            if not sep or not key.strip():
+                raise SystemExit(f"error: --auth-field expects KEY=VALUE, got {pair!r}")
+            config.auth.extra_fields[key.strip()] = value
+        config.auth.enabled = True
+    if args.storage_state:
+        config.auth.storage_state_path = args.storage_state
+    if args.login_mode:
+        config.auth.login_mode = args.login_mode
     if args.no_auth:
         config.auth.enabled = False
 
@@ -121,6 +132,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--password", default=None, help="password for --username")
     p.add_argument("--login-url", default=None,
                    help="page holding the login form (default: target URL)")
+    p.add_argument("--auth-field", action="append", metavar="KEY=VALUE",
+                   help="extra login value the agent maps onto a non-standard "
+                        "field (tenant/company/domain). Repeatable. "
+                        "e.g. --auth-field tenant='Công ty A'")
+    p.add_argument("--storage-state", default=None,
+                   help="path to persist/reuse the authenticated Playwright "
+                        "storage_state (skip login on re-runs)")
+    p.add_argument("--login-mode", choices=["auto", "always", "never"], default=None,
+                   help="auto=agent for hard forms; always=always use the agent; "
+                        "never=deterministic only")
     p.add_argument("--no-auth", action="store_true",
                    help="disable login even if configured")
     # Logging verbosity

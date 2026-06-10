@@ -154,6 +154,9 @@ class SpaNavigator:
                     depth=depth,
                     target_key=target_key,
                 )
+                # Snapshot the API set so endpoints fired during this visit can be
+                # attributed back to the route (route → triggers → endpoint edge).
+                api_before = self.store.api_keys()
                 await self._visit_base(target)
                 self._pages_visited += 1
 
@@ -174,6 +177,11 @@ class SpaNavigator:
                         error=str(exc),
                     )
                     raise
+                # Record the route → endpoint edge for any endpoints discovered
+                # while exploring this route (no-op for non-route targets).
+                self.store.record_triggers_for_path(
+                    target, self.store.api_keys() - api_before
+                )
                 self._log_queue_event(
                     "visit_done",
                     queue,
