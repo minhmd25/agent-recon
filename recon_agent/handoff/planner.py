@@ -122,10 +122,22 @@ def _facet_env(item: dict, cookie_auth: bool) -> dict:
 
 
 def _priority(item: dict, priority_categories: list[str]) -> tuple:
-    """Sort key: prioritized category first, then auth-gated, then has-params."""
+    """Sort key deciding who survives the per-check cap (lower = kept first).
+
+    Order of preference:
+      1. Confirmed over phantom — a route_fragment (a JS-scraped ``/delete`` we
+         never saw on the wire) ranks LAST, so cap slots go to real endpoints
+         instead of being eaten by unverified client-router fragments.
+      2. Observed method over inferred — an endpoint we actually saw beats one
+         whose verb we only guessed.
+      3. Then the rule's prioritized categories, then auth-gated, then has-params.
+    """
     cat = item.get("category") or ""
+    is_fragment = 1 if item.get("route_fragment") else 0
+    inferred = 1 if item.get("method_confidence") == "inferred" else 0
     in_priority = 0 if cat in (priority_categories or []) else 1
-    return (in_priority, 0 if item.get("auth_required") else 1,
+    return (is_fragment, inferred, in_priority,
+            0 if item.get("auth_required") else 1,
             0 if item.get("has_path_params") else 1)
 
 

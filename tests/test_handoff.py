@@ -36,7 +36,9 @@ def test_enrich_endpoint_derives_facets():
     assert ep.has_path_params is True
     assert ep.path_param_types == ("id",)
     assert ep.accepts_body is True
-    assert ep.equiv_class == "POST http://h/api/users/{id}"
+    # equiv_class: "<auth>:<METHOD> <path>" — host dropped, query stripped, and
+    # auth-gated (403 seen) so the prefix is "a".
+    assert ep.equiv_class == "a:POST /api/users/{id}"
 
     get_ep = ApiEndpoint(method="get", url_template="http://h/api/list", status_codes={200})
     enrich_endpoint(get_ep)
@@ -44,6 +46,39 @@ def test_enrich_endpoint_derives_facets():
     assert get_ep.auth_required is False
     assert get_ep.has_path_params is False
     assert get_ep.accepts_body is False
+
+
+def test_route_fragment_flags_js_scraped_relative_routes():
+    """A js_bundle path with no extension / known prefix / observed status is a
+    client-router fragment (apiBase + '/delete'), not a confirmed endpoint."""
+    store = EndpointStore()
+    store.add_api("GET", "http://h/delete", source="js_bundle")              # bare fragment
+    store.add_api("GET", "http://h/history/delete-all", source="js_bundle")  # bare fragment
+    store.add_api("GET", "http://h/admin/roles.php", source="js_bundle")     # real server path (.php)
+    store.add_api("GET", "http://h/api/local/ai", source="js_bundle")        # known backend prefix
+    store.add_api("GET", "http://h/checkout", source="network", status=200)  # observed -> not a fragment
+    enrich_store(store)
+    by = {e.url_template: e for e in store.api_endpoints}
+    assert by["http://h/delete"].route_fragment is True
+    assert by["http://h/history/delete-all"].route_fragment is True
+    assert by["http://h/admin/roles.php"].route_fragment is False
+    assert by["http://h/api/local/ai"].route_fragment is False
+    assert by["http://h/checkout"].route_fragment is False
+
+
+def test_workplan_cap_keeps_real_endpoints_over_fragments():
+    """Route fragments rank last under the cap, so confirmed endpoints survive."""
+    store = EndpointStore()
+    # one real, observed, param-bearing endpoint + many phantom fragments
+    store.add_api("GET", "http://h/admin/report.php?id=1", source="network", status=200)
+    for i in range(60):
+        store.add_api("GET", f"http://h/frag{i}/delete", source="js_bundle")
+    enrich_store(store)
+    cat = ReconCatalog(build_catalog(store.export(), {}))
+    rules = {"W": {"scope": "endpoint", "where": "param_names or route_fragment"}}
+    targets = build_workplan(cat, rules, cap=5)["W"]["targets"]
+    # the real endpoint must be within the (capped) survivors, not crowded out.
+    assert any("/admin/report.php" in t["key"] for t in targets)
 
 
 def test_auth_required_inferred_on_authenticated_run():
@@ -96,6 +131,21 @@ def test_enrich_endpoint_body_and_confidence_facets():
 
     guessed = by_tmpl["http://h/guessed"]
     assert guessed.confidence < 1.0           # js_bundle = weaker evidence
+
+
+def test_enrich_form_assigns_neutral_category_from_action():
+    """A form gets the same neutral category as its action URL, so form-scoped
+    WSTG rules (password policy on auth forms, upload on file forms) can filter."""
+    from recon_agent.store.facets import enrich_form
+    from recon_agent.store.models import FormSpec
+
+    login = enrich_form(FormSpec(action="https://h/login/index.php", method="post",
+                                 fields=[{"name": "password", "type": "password"}]))
+    upload = enrich_form(FormSpec(action="https://h/admin/uploaduser.php", method="post",
+                                  fields=[{"name": "userfile", "type": "hidden"}]))
+    assert login.category == "auth"
+    assert upload.category == "admin"      # /admin wins over content
+    assert upload.accepts_file is True
 
 
 def test_apply_rule_categories_and_enrich_run_offline():

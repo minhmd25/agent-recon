@@ -39,13 +39,15 @@ class ApiEndpoint:
     # the whole list). Defaults are safe so an un-enriched endpoint still exports.
     auth_required: bool = False       # saw 401/403 -> sits behind auth
     side_effect: str = "idempotent"   # idempotent (GET/HEAD) | mutating (POST/...)
+    method_confidence: str = "observed"  # observed (seen on the wire) | inferred (guessed)
     has_path_params: bool = False     # template carries {id}/{uuid}/{slug}/...
     path_param_types: tuple[str, ...] = ()   # which placeholders appear
     accepts_body: bool = False        # mutating method or non-GET with body keys
     body_content_type: str = ""       # json | form | multipart (from request body)
     accepts_file: bool = False        # multipart body carrying a file -> upload test
-    equiv_class: str = ""             # "METHOD url_template" — groups param variants
-    sibling_count: int = 0            # distinct variants seen at this template (trap-aware)
+    route_fragment: bool = False      # js-scraped router fragment (/add, /{id}) not a confirmed server endpoint
+    equiv_class: str = ""             # "auth:METHOD path" — one rep per handler (host/query-insensitive)
+    sibling_count: int = 0            # distinct concrete values at this template's {param} positions
     confidence: float = 1.0           # 0..1 derived from `source` strength
 
     def key(self) -> str:
@@ -107,6 +109,7 @@ class FormSpec:
     skip_reason: str | None = None    # why we did NOT submit (if applicable)
     filled_by: str = "none"           # none | heuristic | llm
     accepts_file: bool = False        # has a file input -> upload-test candidate
+    category: str | None = None       # neutral role of the form's action target
 
     def key(self) -> str:
         names = ",".join(

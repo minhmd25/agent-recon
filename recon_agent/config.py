@@ -149,7 +149,7 @@ class LLMConfig(BaseModel):
     # "none" is for local relays that do not require auth.
     auth_style: str = "auto"          # auto | x-api-key | bearer | none
     auth_token_env: str = "ANTHROPIC_AUTH_TOKEN"
-    max_tokens_per_call: int = 1024
+    max_tokens_per_call: int = 2048   # headroom so a full classify batch's JSON isn't truncated
     # Gating heuristic threshold: forms with more fields than this need the LLM.
     form_field_threshold: int = 3
     # "auto": heuristic first, LLM only for hard forms. "always": call the LLM

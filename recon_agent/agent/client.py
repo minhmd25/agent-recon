@@ -302,8 +302,16 @@ class LLMClient:
         try:
             content = data["choices"][0]["message"].get("content") or ""
         except Exception:
+            log.warning("LLM OpenAI response had no choices/message content")
             return None
-        return _parse_json_object(content)
+        parsed = _parse_json_object(content)
+        if parsed is None:
+            # The relay answered but not with a JSON object we can use (prose,
+            # truncated by max_tokens, or a different shape). Surface a short
+            # sample so a 0-mapped classification is diagnosable, not silent.
+            log.warning("LLM OpenAI returned non-JSON-object content: %r",
+                        (content or "")[:200])
+        return parsed
 
 
 # ---- deterministic stub generator (fake provider) ---------------------------
@@ -378,7 +386,82 @@ def _parse_json_object(text: str) -> dict | None:
             continue
         if isinstance(data, dict):
             return data
+
+    # Backstop: a reply truncated by max_tokens (e.g. a long classify batch) is
+    # invalid JSON but usually has many complete entries before the cut. Salvage
+    # those rather than dropping the whole batch.
+    salvaged = _salvage_truncated_json(cleaned)
+    if isinstance(salvaged, dict):
+        return salvaged
     return None
+
+
+def _salvage_truncated_json(text: str) -> dict | None:
+    """Recover a dict from JSON cut off mid-stream (truncated by a token limit).
+
+    Walks the prefix tracking string/escape state and bracket depth, drops any
+    trailing partial token, and closes the still-open brackets so json.loads can
+    parse the complete portion. Best-effort: returns None if nothing parses.
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    s = text[start:]
+    in_str = False
+    escaped = False
+    last_safe = -1  # index of the last array-level comma (a safe place to cut)
+    stack: list[str] = []
+    for i, ch in enumerate(s):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+        elif ch == "," and stack and stack[-1] == "[":
+            # a comma whose immediate container is an array = clean boundary
+            # BETWEEN complete elements. (A comma inside an object entry has '{'
+            # on top and must NOT be a cut point, or we keep a partial entry.)
+            last_safe = i  # cut BEFORE this comma
+    if last_safe == -1:
+        return None
+    prefix = s[:last_safe]
+    # close the brackets that were open at the cut, innermost first
+    # (recompute the open stack for the prefix we kept)
+    closers = {"{": "}", "[": "]"}
+    in_str = False
+    escaped = False
+    open_stack: list[str] = []
+    for ch in prefix:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            open_stack.append(ch)
+        elif ch in "}]" and open_stack:
+            open_stack.pop()
+    repaired = prefix + "".join(closers[c] for c in reversed(open_stack))
+    try:
+        data = json.loads(repaired)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _json_mode_prompt(system: str, user: str, schema: dict) -> tuple[str, str]:

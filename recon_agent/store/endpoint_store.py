@@ -4,9 +4,11 @@ Holds three separate collections (plan §3, §5 — UI routes vs API endpoints a
 never merged): ApiEndpoint, UiRoute, FormSpec, plus an ActionLog audit trail.
 
 Dedup is driven by the normalization engine. The store also maintains
-`sibling_counts`: for every (path-prefix, segment-index) it counts distinct
-values seen, so high-cardinality positions collapse to {slug} on the fly — this
-is what stops calendar / faceted-search / slug traps from exploding the crawl.
+per-segment distinct-value counts: for every (path-prefix, segment-index) it
+counts distinct values seen, so high-cardinality positions collapse to {slug} on
+the fly — this is what stops calendar / faceted-search / slug traps from
+exploding the crawl. The same counts drive `variant_count` (the per-endpoint
+"applies to N variants" annotation), measured only at parameter positions.
 """
 
 from __future__ import annotations
@@ -75,18 +77,36 @@ class EndpointStore:
             prefix = prefix.rstrip("/") + "/" + seg
         return counts
 
-    def max_sibling_count(self, url: str) -> int:
-        """Largest distinct-value count seen at any segment of this URL's path.
+    def variant_count(self, url_template: str, example_url: str) -> int:
+        """Distinct concrete values seen at this template's parameter positions.
 
-        A high value means this endpoint sits at a high-cardinality position (a
-        listing of ids/slugs), i.e. it has many sibling variants — the handoff
-        annotates "applies to N variants" from this. Read-only; no recording.
+        `url_template` is the normalized template (with ``{id}``/``{slug}``/...
+        placeholders); `example_url` is one concrete URL it was built from. We
+        count distinct values ONLY at the segment indices that the template
+        turned into a placeholder — i.e. the actual parameter positions — and
+        return the largest such count.
+
+        This is the trap-aware "applies to N variants" annotation. A fixed path
+        with no placeholders has no parameter position, so it returns 0 — it does
+        NOT pick up the top-level namespace's distinct-route-name count (the bug
+        that made every endpoint report the same inflated number). Read-only.
         """
         from urllib.parse import urlparse
 
-        path = urlparse(url).path
+        # Compare on PATH segments of both: _sibling_counts_for indexes by the
+        # path's split('/') (example's path), so the template must be reduced to
+        # its path too or the placeholder indices won't line up with the counts.
+        # urlparse(...).path returns the path for a full URL and the whole string
+        # for a bare path, so it normalizes both template shapes without a guess.
+        tmpl_segs = urlparse(url_template).path.split("/")
+        path = urlparse(example_url).path
         counts = self._sibling_counts_for(path)
-        return max(counts.values(), default=0)
+        param_counts = [
+            counts.get(i, 0)
+            for i, seg in enumerate(tmpl_segs)
+            if seg.startswith("{") and seg.endswith("}")
+        ]
+        return max(param_counts, default=0)
 
     def _normalize(self, url: str) -> str:
         path = urlparse(url).path

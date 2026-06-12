@@ -23,30 +23,66 @@ from ..store.endpoint_store import EndpointStore
 _INTERESTING = {"xhr", "fetch", "websocket", "document"}
 
 
+# Cap recursion into nested JSON bodies so a deep/bulk payload (GraphQL, a
+# Moodle service array) can't add an unbounded pile of keys to the signature.
+_JSON_KEY_DEPTH = 4
+
+
+def _json_body_keys(obj, depth: int = 0) -> set[str]:
+    """Leaf+object KEY names from a parsed JSON body (recursing, depth-capped).
+
+    Returns only the *key* strings (e.g. ``index``, ``methodname``, ``component``)
+    — never the serialized values — so a body like
+    ``[{"index":0,"methodname":"core_get_string","args":{...}}]`` contributes the
+    real param keys, not the whole blob.
+    """
+    names: set[str] = set()
+    if depth > _JSON_KEY_DEPTH:
+        return names
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            names.add(str(k))
+            names |= _json_body_keys(v, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            names |= _json_body_keys(item, depth + 1)
+    return names
+
+
 def _param_names(url: str, post_data: str | None) -> tuple[str, ...]:
-    """Collect query keys + (best-effort) body keys for dedup signature."""
+    """Collect query keys + (best-effort) body keys for the dedup signature.
+
+    JSON bodies are parsed FIRST and reduced to their key names. Only when the
+    body is not JSON and actually looks urlencoded do we fall back to parse_qsl
+    — feeding a JSON string to parse_qsl returns the entire blob as a single
+    "key", which used to pollute param_names (and thus the dedup key).
+    """
     from urllib.parse import parse_qsl
 
     names: set[str] = set()
     q = urlparse(url).query
     if q:
         names.update(k for k, _ in parse_qsl(q, keep_blank_values=True))
+
     if post_data:
-        # try urlencoded body; JSON bodies are handled leniently
-        try:
-            names.update(k for k, _ in parse_qsl(post_data, keep_blank_values=True))
-        except Exception:
-            pass
         stripped = post_data.strip()
-        if stripped.startswith("{"):
+        parsed_json = None
+        if stripped[:1] in "{[":
             try:
                 import json
 
-                obj = json.loads(stripped)
-                if isinstance(obj, dict):
-                    names.update(str(k) for k in obj.keys())
+                parsed_json = json.loads(stripped)
             except Exception:
-                pass
+                parsed_json = None
+        if parsed_json is not None:
+            names |= _json_body_keys(parsed_json)
+        elif "=" in stripped:
+            # genuine urlencoded body (never run on something that JSON-parsed)
+            names.update(k for k, _ in parse_qsl(stripped, keep_blank_values=True))
+
+    # Serialized-blob guard: a real scalar param key never contains JSON
+    # structure punctuation. Drops anything that slipped through as a fragment.
+    names = {n for n in names if n and not any(c in n for c in '{}[]":,')}
     return tuple(sorted(names))
 
 

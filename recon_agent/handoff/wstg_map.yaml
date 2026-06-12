@@ -4,21 +4,40 @@
 # facets it references (auth_required, side_effect, has_path_params, ...) are
 # neutral — swap to a different checklist by editing this file, never the recon.
 #
+# ── How the phase-2 (checklist-driven) agent uses this file ──────────────────
+# The agent walks the FULL ~97-item OWASP WSTG list. For each item it consults
+# this map as a lookup:
+#   • item PRESENT here  → use the pre-computed targets in workplan.json (a
+#       deterministic facet pre-filter already narrowed the surface for you).
+#   • item ABSENT here   → no facet pre-filter is meaningful for it; discover
+#       targets yourself via catalog.search()/the catalog, or do it as a manual
+#       review item. Absence is intentional, not an omission (Option B): we only
+#       list items a recon facet can genuinely narrow. ~30-40 of 97 qualify.
+#
 # Per item:
 #   scope:   host | surface | endpoint | flow   (tier; host needs no endpoints)
 #   source:  endpoints | forms                  (default endpoints)
-#   where:   restricted boolean over facets     (omit for host scope)
+#   where:   restricted boolean over facets     (omit for host/surface-all)
 #   cap_per: equiv_class                         (1 representative per handler)
-#   priority_categories: [..]                    (rank these first)
+#   priority_categories: [..]                    (rank these first under the cap)
 #   note:    human label
 #
 # Facet vocabulary: method, category, auth_required, side_effect, mutating,
-# has_path_params, accepts_body, accepts_file (forms), param_names, cookie_auth.
+# method_confidence, has_path_params, path_param_types, accepts_body,
+# accepts_file (forms), param_names, cookie_auth.
+# category is a closed, DOMAIN-NEUTRAL technical-role set:
+#   auth, admin, user, content, file, integration, config, static.
 
-# ---- Tier 0: host-level (only the Target Profile is needed) ------------------
+# ════════════════════════════════════════════════════════════════════════════
+# Tier 0 — host-level: answered entirely from target_profile.json (no endpoints)
+# ════════════════════════════════════════════════════════════════════════════
+WSTG-INFO-02: {scope: host, note: "Fingerprint web server"}
 WSTG-INFO-08: {scope: host, note: "Fingerprint web application framework"}
+WSTG-CONF-01: {scope: host, note: "Network/infrastructure configuration"}
+WSTG-CONF-02: {scope: host, note: "Application platform configuration"}
 WSTG-CONF-06: {scope: host, note: "Test HTTP methods"}
 WSTG-CONF-07: {scope: host, note: "HTTP Strict Transport Security"}
+WSTG-CONF-10: {scope: host, note: "Test for subdomain takeover (DNS/CNAME)"}
 WSTG-SESS-02: {scope: host, note: "Cookie attributes (Secure/HttpOnly/SameSite)"}
 WSTG-CRYP-01: {scope: host, note: "Weak transport layer security"}
 WSTG-CRYP-03: {scope: host, note: "Sensitive info over unencrypted channels"}
@@ -26,21 +45,45 @@ WSTG-CLNT-07: {scope: host, note: "Cross-Origin Resource Sharing (CORS)"}
 WSTG-CLNT-09: {scope: host, note: "Clickjacking (X-Frame-Options/CSP)"}
 WSTG-ERRH-01: {scope: host, note: "Improper error handling"}
 
-# ---- Tier 1: surface (filter the catalog by facet) --------------------------
+# ════════════════════════════════════════════════════════════════════════════
+# Tier 1 — surface: filter the whole catalog by a coarse facet
+# ════════════════════════════════════════════════════════════════════════════
 WSTG-INFO-06:
   scope: surface
   where: ""                       # every endpoint + form is an entry point
   note: "Identify application entry points"
+WSTG-INFO-04:
+  scope: surface
+  where: ""
+  note: "Enumerate applications / surface on the host"
 WSTG-CONF-05:
   scope: surface
   where: "category == 'admin'"
   note: "Enumerate admin interfaces"
+WSTG-CONF-04:
+  scope: surface
+  where: "category == 'static' or category == 'file'"
+  note: "Review old/backup/unreferenced files & extensions"
 WSTG-IDNT-02:
   scope: surface
   where: "category == 'auth'"
   note: "User registration / identity process"
+WSTG-IDNT-04:
+  scope: surface
+  where: "category == 'auth' or category == 'user'"
+  note: "Account enumeration / guessable accounts"
 
-# ---- Tier 1/flow: authentication --------------------------------------------
+# ════════════════════════════════════════════════════════════════════════════
+# Tier 1/flow — authentication & session (the auth surface)
+# ════════════════════════════════════════════════════════════════════════════
+WSTG-ATHN-01:
+  scope: flow
+  where: "category == 'auth'"
+  note: "Credentials transported over an encrypted channel"
+WSTG-ATHN-02:
+  scope: flow
+  where: "category == 'auth'"
+  note: "Default credentials"
 WSTG-ATHN-03:
   scope: flow
   where: "category == 'auth'"
@@ -49,50 +92,120 @@ WSTG-ATHN-04:
   scope: flow
   where: "category == 'auth'"
   note: "Bypassing authentication schema"
+WSTG-ATHN-07:
+  scope: flow
+  source: forms
+  where: "category == 'auth'"
+  note: "Weak password policy (registration/change forms)"
+WSTG-ATHN-09:
+  scope: flow
+  source: forms
+  where: "category == 'auth'"
+  note: "Weak password change / reset"
+WSTG-SESS-01:
+  scope: endpoint
+  where: "mutating and cookie_auth"
+  cap_per: equiv_class
+  note: "Session management schema (state-changing under cookie auth)"
+WSTG-SESS-03:
+  scope: flow
+  where: "category == 'auth'"
+  note: "Session fixation"
+WSTG-SESS-09:
+  scope: flow
+  where: "category == 'auth'"
+  note: "Session timeout / logout"
 
-# ---- Tier 1: authorization / access control ---------------------------------
-WSTG-ATHZ-02:
-  scope: endpoint
-  where: "auth_required"
-  cap_per: equiv_class
-  priority_categories: [admin, user, crud]
-  note: "Bypassing authorization schema"
-WSTG-ATHZ-04:
-  scope: endpoint
-  where: "has_path_params and auth_required"
-  cap_per: equiv_class
-  priority_categories: [user, crud, admin]
-  note: "Insecure Direct Object References (IDOR/BOLA)"
+# ════════════════════════════════════════════════════════════════════════════
+# Tier 1 — authorization / access control
+# ════════════════════════════════════════════════════════════════════════════
 WSTG-ATHZ-01:
   scope: endpoint
   where: "'slug' in path_param_types or 'hash' in path_param_types"
   cap_per: equiv_class
   note: "Directory traversal / file include candidates"
-
-# ---- Tier 2: input validation (test 1 representative per handler) ------------
-WSTG-INPV-05:
+WSTG-ATHZ-02:
   scope: endpoint
-  where: "param_names"
+  where: "auth_required"
   cap_per: equiv_class
-  priority_categories: [crud, admin, user]
-  note: "SQL injection"
+  priority_categories: [admin, user, content]
+  note: "Bypassing authorization schema"
+WSTG-ATHZ-03:
+  scope: endpoint
+  where: "auth_required and (category == 'admin' or mutating)"
+  cap_per: equiv_class
+  priority_categories: [admin, content, user]
+  note: "Privilege escalation"
+WSTG-ATHZ-04:
+  scope: endpoint
+  where: "has_path_params and auth_required"
+  cap_per: equiv_class
+  priority_categories: [user, content, admin]
+  note: "Insecure Direct Object References (IDOR/BOLA)"
+
+# ════════════════════════════════════════════════════════════════════════════
+# Tier 2 — input validation (test one representative per handler)
+# ════════════════════════════════════════════════════════════════════════════
 WSTG-INPV-01:
   scope: endpoint
   where: "accepts_body or param_names"
   cap_per: equiv_class
   note: "Reflected XSS"
+WSTG-INPV-02:
+  scope: endpoint
+  where: "(accepts_body or param_names) and mutating"
+  cap_per: equiv_class
+  note: "Stored XSS (mutating, body/param-bearing)"
+WSTG-INPV-04:
+  scope: endpoint
+  where: "param_names"
+  cap_per: equiv_class
+  note: "HTTP parameter pollution"
+WSTG-INPV-05:
+  scope: endpoint
+  where: "param_names"
+  cap_per: equiv_class
+  priority_categories: [content, admin, user]
+  note: "SQL injection"
+WSTG-INPV-06:
+  scope: endpoint
+  where: "param_names or accepts_body"
+  cap_per: equiv_class
+  note: "LDAP / NoSQL / command injection surface"
+WSTG-INPV-11:
+  scope: endpoint
+  where: "param_names and (category == 'content' or category == 'integration')"
+  cap_per: equiv_class
+  note: "Code/command injection candidates"
+WSTG-INPV-12:
+  scope: endpoint
+  where: "param_names"
+  cap_per: equiv_class
+  note: "Command injection"
 WSTG-INPV-19:
   scope: endpoint
-  where: "param_names and category == 'file'"
+  where: "category == 'file'"
   cap_per: equiv_class
-  note: "Server-Side Request Forgery candidates"
+  note: "Local/remote file include + path traversal on file-handling endpoints"
 
-# ---- Tier 2/3: session, CSRF, business logic, upload ------------------------
+# ════════════════════════════════════════════════════════════════════════════
+# Tier 2/3 — session/CSRF, business logic, upload, API
+# ════════════════════════════════════════════════════════════════════════════
 WSTG-SESS-05:
   scope: endpoint
   where: "mutating and cookie_auth"
   cap_per: equiv_class
   note: "Cross-Site Request Forgery (state-changing + cookie auth)"
+WSTG-BUSL-01:
+  scope: endpoint
+  where: "mutating and accepts_body"
+  cap_per: equiv_class
+  note: "Business logic data validation (state-changing inputs)"
+WSTG-BUSL-07:
+  scope: endpoint
+  where: "mutating"
+  cap_per: equiv_class
+  note: "Defenses against application mis-use (repeatable state changes)"
 WSTG-BUSL-09:
   scope: endpoint
   source: forms
@@ -102,4 +215,5 @@ WSTG-APIT-01:
   scope: endpoint
   where: "mutating and accepts_body"
   cap_per: equiv_class
+  priority_categories: [integration, content, admin]
   note: "API testing (mass assignment / body-accepting endpoints)"

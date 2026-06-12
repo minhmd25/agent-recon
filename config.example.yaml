@@ -69,7 +69,7 @@ llm:
   auth_style: "auto"        # auto | x-api-key | bearer | none
   api_key_env: "OPENAI_API_KEY"
   auth_token_env: "ANTHROPIC_AUTH_TOKEN"
-  max_tokens_per_call: 1024
+  max_tokens_per_call: 2048   # headroom so a classify batch's JSON output isn't truncated
   form_field_threshold: 3   # forms with more fields than this -> LLM fill
   form_fill_mode: "auto"    # auto=heuristic first (LLM only when gating says so); always=LLM fills every form
 

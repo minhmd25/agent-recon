@@ -2,8 +2,32 @@
 
 import pytest
 
-from recon_agent.agent.client import LLMClient
+from recon_agent.agent.client import LLMClient, _parse_json_object
 from recon_agent.config import BudgetConfig, LLMConfig
+
+
+def test_parse_json_object_complete_and_fenced():
+    assert _parse_json_object('{"classes":[{"i":0,"category":"auth"}]}')["classes"][0]["category"] == "auth"
+    assert _parse_json_object('```json\n{"a": 1}\n```')["a"] == 1
+    assert _parse_json_object("19: /history -> user") is None   # prose, not JSON
+    assert _parse_json_object("") is None
+
+
+def test_parse_json_object_salvages_truncated_batch():
+    """A classify reply cut off by max_tokens must keep its COMPLETE entries and
+    drop the partial tail (the real relay failure: batch JSON exceeded 1024)."""
+    truncated = (
+        '{\n  "classes": [\n'
+        '    {\n      "i": 0,\n      "category": "static"\n    },\n'
+        '    {\n      "i": 1,\n      "category": "admin"\n    },\n'
+        '    {\n      "i": 2, "cat'           # cut mid-entry
+    )
+    got = _parse_json_object(truncated)
+    assert got is not None
+    assert got["classes"] == [
+        {"i": 0, "category": "static"},
+        {"i": 1, "category": "admin"},
+    ]  # partial 3rd entry dropped, not half-kept
 
 
 @pytest.fixture

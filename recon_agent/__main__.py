@@ -152,7 +152,44 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+# Playwright fires some navigation work as background futures we don't await
+# (a page that redirects/aborts under us during the crawl). When such a future
+# carries an exception nobody retrieves, asyncio logs the whole traceback at
+# ERROR — alarming noise for a benign, already-handled "the page navigated away"
+# event. These signatures are the ones we observe and deliberately tolerate.
+_BENIGN_ASYNC_ERRORS = (
+    "ERR_ABORTED",
+    "ERR_NETWORK_CHANGED",
+    "adopt element handle from a different document",
+    "interrupted by another navigation",
+    "Target page, context or browser has been closed",
+)
+
+
+def _install_benign_exception_handler() -> None:
+    """Downgrade known-benign unretrieved Playwright future errors to one debug
+    line; let every other loop exception through unchanged."""
+    loop = asyncio.get_running_loop()
+    default = loop.get_exception_handler()
+
+    def handler(loop, context):
+        exc = context.get("exception")
+        message = f"{context.get('message', '')} {exc!r}"
+        if any(sig in message for sig in _BENIGN_ASYNC_ERRORS):
+            from .logsetup import get_logger
+            get_logger("net").debug("ignored benign async error: %s",
+                                    message.strip()[:160])
+            return
+        if default is not None:
+            default(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
 async def _run(config: ReconConfig) -> dict:
+    _install_benign_exception_handler()
     orch = ReconOrchestrator(config)
     return await orch.run()
 

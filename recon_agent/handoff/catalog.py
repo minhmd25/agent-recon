@@ -24,11 +24,13 @@ _ENDPOINT_FACETS = (
     "category",
     "auth_required",
     "side_effect",
+    "method_confidence",
     "has_path_params",
     "path_param_types",
     "accepts_body",
     "body_content_type",
     "accepts_file",
+    "route_fragment",
     "equiv_class",
     "sibling_count",
     "param_names",
@@ -236,6 +238,7 @@ class ReconCatalog:
         has_path_params: bool | None = None,
         accepts_body: bool | None = None,
         accepts_file: bool | None = None,
+        route_fragment: bool | None = None,
         method: str | None = None,
         limit: int | None = None,
     ) -> list[dict]:
@@ -243,6 +246,8 @@ class ReconCatalog:
         out = []
         for e in self._endpoints:
             if category is not None and (e.get("category") or "") != category:
+                continue
+            if route_fragment is not None and bool(e.get("route_fragment")) != route_fragment:
                 continue
             if auth_required is not None and bool(e.get("auth_required")) != auth_required:
                 continue
