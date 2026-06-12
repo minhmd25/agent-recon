@@ -184,7 +184,10 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
     form_headers = [
         "Action",
         "Method",
+        "Category",
         "Side Effect",
+        "Auth",
+        "File",
         "Submitted",
         "Skip Reason",
         "Filled By",
@@ -193,7 +196,10 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
         [
             _md_escape(f.get("action")),
             _md_escape(f.get("method")),
+            _md_escape(f.get("category")),
             _md_escape(f.get("side_effect")),
+            _md_escape(f.get("auth_required")),
+            _md_escape(f.get("accepts_file")),
             _md_escape(f.get("submitted")),
             _md_escape(f.get("skip_reason")),
             _md_escape(f.get("filled_by")),

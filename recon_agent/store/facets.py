@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from .models import (
     SIDE_EFFECT_IDEMPOTENT,
     SIDE_EFFECT_MUTATING,
+    SIDE_EFFECT_UNKNOWN,
     ApiEndpoint,
     FormSpec,
 )
@@ -217,8 +218,29 @@ def _field_accepts_file(field: dict) -> bool:
     return any(m in fid or m in sel for m in _FILECHOOSE_MARKERS)
 
 
-def enrich_form(form: FormSpec) -> FormSpec:
-    """Fill handoff facets on one form in place; return it."""
+def _form_looks_public(form: FormSpec) -> bool:
+    """True when a form's action is part of the unauthenticated surface.
+
+    Mirrors `_looks_public` for endpoints: the login/registration flow and the
+    metadata/probe paths stay reachable without a session. A virtual SPA form
+    with no action is treated as gated on an authenticated run (it lives on a
+    page we only reached while logged in).
+    """
+    if form.category == "auth":
+        return True
+    action = (form.action or "").split("?", 1)[0].split("#", 1)[0].lower()
+    if not action:
+        return False
+    return any(hint in action for hint in _PUBLIC_PATH_HINTS)
+
+
+def enrich_form(form: FormSpec, *, authenticated: bool = False) -> FormSpec:
+    """Fill handoff facets on one form in place; return it.
+
+    `authenticated` reflects whether the crawl held a valid session, so a form
+    whose action isn't public is flagged auth_required — the same inference
+    enrich_endpoint makes, giving form-scoped authz checks real candidates.
+    """
     form.accepts_file = any(_field_accepts_file(f) for f in form.fields)
     # A form is an endpoint addressed by its action URL — give it the same
     # neutral category so form-scoped WSTG rules (e.g. password-policy on auth
@@ -227,6 +249,15 @@ def enrich_form(form: FormSpec) -> FormSpec:
         from ..agent.classifier import category_for_url
 
         form.category = category_for_url(form.action)
+    # Resolve side_effect deterministically from method + sensitive fields so
+    # every exported form carries a real class — forms never submitted during the
+    # crawl would otherwise keep the DOM extractor's "unknown" default, blinding
+    # mutating-form WSTG rules. classify_side_effect never returns "unknown".
+    if form.side_effect == SIDE_EFFECT_UNKNOWN:
+        from ..agent.gating import classify_side_effect
+
+        form.side_effect = classify_side_effect(form)
+    form.auth_required = authenticated and not _form_looks_public(form)
     return form
 
 
@@ -249,4 +280,4 @@ def enrich_store(store, *, authenticated: bool = False) -> None:
         except Exception:
             ep.sibling_count = 0
     for form in store.forms:
-        enrich_form(form)
+        enrich_form(form, authenticated=authenticated)

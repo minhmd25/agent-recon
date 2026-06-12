@@ -103,6 +103,7 @@ class FormSpec:
     fields: list[dict] = field(default_factory=list)
     # each field dict: {tag,type,name,id,placeholder,required,options?}
     side_effect: str = SIDE_EFFECT_UNKNOWN
+    auth_required: bool | None = None  # action sits behind a session (filled by enrich_form)
     ui_selector: str = ""             # stable selector to locate the form
     submit_selector: str = ""         # explicit submit control for virtual forms
     submitted: bool = False           # did we actually submit it?

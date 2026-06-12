@@ -93,6 +93,8 @@ def build_catalog(store_export: dict, target_profile: dict | None = None) -> dic
         "with_path_params": sum(1 for e in endpoints if e.get("has_path_params")),
         "accepts_file_endpoints": sum(1 for e in endpoints if e.get("accepts_file")),
         "accepts_file_forms": sum(1 for f in forms if f.get("accepts_file")),
+        "mutating_forms": sum(1 for f in forms if f.get("side_effect") == "mutating"),
+        "auth_required_forms": sum(1 for f in forms if f.get("auth_required")),
     }
 
     return {

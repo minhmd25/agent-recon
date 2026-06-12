@@ -25,7 +25,7 @@ safety:
 
 budget:                     # convergence limits (NOT safety) — keep these
   max_pages: 300
-  max_depth: 4                   # depth-2 already fans out to ~270 links; deeper adds little
+  max_depth: 3                   # depth-2 already fans out to ~270 links; deeper adds little
   max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
   max_llm_calls: 200
   max_llm_tokens: 500000

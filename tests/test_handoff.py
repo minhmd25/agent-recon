@@ -148,6 +148,49 @@ def test_enrich_form_assigns_neutral_category_from_action():
     assert upload.accepts_file is True
 
 
+def test_enrich_form_resolves_side_effect_and_auth():
+    """Every exported form must carry a real side_effect (never the DOM extractor's
+    "unknown" default) and an auth_required flag, so mutating-form and authz WSTG
+    rules get honest candidates even for forms the crawl never submitted."""
+    from recon_agent.store.facets import enrich_form
+    from recon_agent.store.models import SIDE_EFFECT_UNKNOWN, FormSpec
+
+    # A POST form on the authenticated surface -> mutating + auth-gated.
+    edit = enrich_form(
+        FormSpec(action="https://h/admin/editrole.php", method="post",
+                 fields=[{"name": "name", "type": "text"}]),
+        authenticated=True,
+    )
+    assert edit.side_effect == "mutating"
+    assert edit.auth_required is True
+
+    # A GET search form with no sensitive field -> idempotent.
+    search = enrich_form(
+        FormSpec(action="https://h/search.php", method="get",
+                 fields=[{"name": "q", "type": "search"}]),
+        authenticated=True,
+    )
+    assert search.side_effect == "idempotent"
+
+    # The login form is public surface even on an authenticated run.
+    login = enrich_form(
+        FormSpec(action="https://h/login/index.php", method="post",
+                 fields=[{"name": "password", "type": "password"}]),
+        authenticated=True,
+    )
+    assert login.auth_required is False
+
+    # An unauthenticated run never flags a form auth_required.
+    anon = enrich_form(
+        FormSpec(action="https://h/admin/editrole.php", method="post",
+                 fields=[{"name": "name", "type": "text"}]),
+        authenticated=False,
+    )
+    assert anon.auth_required is False
+    assert anon.side_effect == "mutating"  # still resolved, never "unknown"
+    assert anon.side_effect != SIDE_EFFECT_UNKNOWN
+
+
 def test_apply_rule_categories_and_enrich_run_offline():
     """The deterministic category + facet pass works without any LLM (the fix for
     the 'category=null' gap on --no-llm runs)."""
