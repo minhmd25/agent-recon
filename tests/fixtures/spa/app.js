@@ -7,12 +7,26 @@ function render(route) {
 
   if (route.startsWith("#/dashboard")) {
     fetch("/api/v1/dashboard/stats");
+    fetch("/graphql", {
+      method: "POST",
+      headers: {"content-type": "application/json"},
+      body: JSON.stringify({
+        operationName: "DashboardSummary",
+        query: "query DashboardSummary { dashboard { total } }"
+      })
+    });
+    const events = new EventSource("/api/events");
+    events.onerror = () => events.close();
     const xhr = new XMLHttpRequest();
     xhr.open("GET", "/api/v1/notifications");
     xhr.send();
     app.innerHTML += '<form id="search" action="/api/v1/search" method="get">' +
       '<input name="q" type="search" placeholder="search" />' +
       '<button type="submit">Search</button></form>';
+    app.innerHTML += '<button id="route-action">Route Action</button>';
+    document.getElementById("route-action").addEventListener("click", () => {
+      fetch("/api/route/dashboard");
+    });
   } else if (route.startsWith("#/users")) {
     fetch("/api/v1/users?page=1");
     fetch("/api/v1/users/42");        // id -> should template to {id}
@@ -22,6 +36,10 @@ function render(route) {
       '<input name="email" type="email" required />' +
       '<input name="role" />' +
       '<button type="submit">Invite</button></form>';
+    app.innerHTML += '<button id="route-action">Route Action</button>';
+    document.getElementById("route-action").addEventListener("click", () => {
+      fetch("/api/route/users");
+    });
   } else if (route.startsWith("#/post/")) {
     const slug = route.split("/").pop();
     fetch("/api/v1/posts/" + slug);
@@ -35,6 +53,16 @@ function route() {
 window.addEventListener("hashchange", route);
 window.addEventListener("DOMContentLoaded", () => {
   route();
+  new Worker("/static/worker.js");
+
+  let lazyLoaded = false;
+  window.addEventListener("scroll", () => {
+    const atBottom = window.scrollY + window.innerHeight >= document.body.scrollHeight - 10;
+    if (atBottom && !lazyLoaded) {
+      lazyLoaded = true;
+      fetch("/api/scroll/lazy");
+    }
+  });
 
   document.getElementById("load-more").addEventListener("click", () => {
     fetch("/api/items?page=2");       // revealed only on click
@@ -44,6 +72,26 @@ window.addEventListener("DOMContentLoaded", () => {
     // pushState route (not a hash) — exercises history hook
     history.pushState({}, "", "/panel/details");
     fetch("/api/v1/panel/details");
+    const chunk = document.createElement("script");
+    chunk.src = "/static/lazy.js";
+    document.head.appendChild(chunk);
+  });
+
+  document.getElementById("open-modal").addEventListener("click", () => {
+    if (document.getElementById("modal-next")) return;
+    const next = document.createElement("button");
+    next.id = "modal-next";
+    next.textContent = "Continue";
+    next.addEventListener("click", () => fetch("/api/modal/deep"));
+    document.body.appendChild(next);
+  });
+
+  document.getElementById("send-beacon").addEventListener("click", () => {
+    navigator.sendBeacon("/api/beacon", "test");
+  });
+
+  document.getElementById("open-popup").addEventListener("click", () => {
+    window.open("/popup-page", "fixture-popup");
   });
 
   document.getElementById("logout-btn").addEventListener("click", () => {

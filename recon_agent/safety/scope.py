@@ -33,8 +33,8 @@ class ScopeGuard:
         self.config = scope_config
         # Normalize the allow-list once: lower-cased hostnames, port stripped.
         self._hosts: list[str] = [self._host_only(h) for h in scope_config.hosts if h]
-        # Disallow path prefixes parsed from robots.txt (User-agent: *).
-        self._disallow: list[str] = []
+        # (is_allow, pattern) rules parsed from the User-agent: * group(s).
+        self._robots_rules: list[tuple[bool, str]] = []
 
     # ---- host scope ----------------------------------------------------------
 
@@ -88,10 +88,9 @@ class ScopeGuard:
         for use when ``respect_robots`` is enabled; parsing is cheap and
         harmless otherwise. Re-parsing replaces any previous rules.
         """
-        disallow: list[str] = []
-        in_star_group = False
-        # Tracks whether the current contiguous block of User-agent lines
-        # includes the "*" agent (groups can list several agents back-to-back).
+        rules: list[tuple[bool, str]] = []
+        agents: set[str] = set()
+        directives_started = False
         for raw in robots_txt.splitlines():
             line = raw.split("#", 1)[0].strip()
             if not line or ":" not in line:
@@ -100,12 +99,17 @@ class ScopeGuard:
             field = field.strip().lower()
             value = value.strip()
             if field == "user-agent":
-                in_star_group = value == "*"
-            elif field == "disallow" and in_star_group:
-                # An empty Disallow means "allow everything" — skip it.
-                if value:
-                    disallow.append(value)
-        self._disallow = disallow
+                # A user-agent after directives starts a new group. Consecutive
+                # user-agent lines belong to the same group.
+                if directives_started:
+                    agents = set()
+                    directives_started = False
+                agents.add(value.lower())
+            elif field in {"allow", "disallow"}:
+                directives_started = True
+                if "*" in agents and value:
+                    rules.append((field == "allow", value))
+        self._robots_rules = rules
 
     def allowed_by_robots(self, url: str) -> bool:
         """True unless robots is respected AND the path is under a Disallow rule.
@@ -118,10 +122,15 @@ class ScopeGuard:
         if not self.config.respect_robots:
             return True
         path = urlparse(url).path or "/"
-        for rule in self._disallow:
-            if self._robots_match(rule, path):
-                return False
-        return True
+        matches = [
+            (len(rule.rstrip("$")), is_allow)
+            for is_allow, rule in self._robots_rules
+            if self._robots_match(rule, path)
+        ]
+        if not matches:
+            return True
+        # Longest rule wins; Allow wins an equally-specific tie.
+        return max(matches, key=lambda item: (item[0], item[1]))[1]
 
     @staticmethod
     def _robots_match(rule: str, path: str) -> bool:

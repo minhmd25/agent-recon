@@ -123,7 +123,9 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
     if not api_endpoints:
         lines.extend(["_none_", ""])
     else:
-        api_headers = ["Method", "Template", "Status Codes", "Source", "Params"]
+        api_headers = [
+            "Method", "Template", "Status Codes", "Source", "Params", "Operations"
+        ]
         # Stable, readable order: alphabetical, but keep "uncategorized" last.
         def _category_sort_key(name: str) -> tuple[int, str]:
             return (1 if name == "uncategorized" else 0, name)
@@ -139,8 +141,9 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
                         _md_escape(ep.get("method")),
                         _md_escape(ep.get("url_template")),
                         _fmt_list(ep.get("status_codes")),
-                        _md_escape(ep.get("source")),
+                        _fmt_list(ep.get("sources") or [ep.get("source")]),
                         _fmt_list(ep.get("param_names")),
+                        _fmt_list(ep.get("operation_names")),
                     ]
                 )
             lines.extend(_md_table(api_headers, rows))

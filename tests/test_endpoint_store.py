@@ -29,12 +29,24 @@ def test_status_codes_merge():
     assert s.api_endpoints[0].status_codes == {200, 401}
 
 
+def test_operation_names_merge_and_export():
+    s = EndpointStore()
+    s.add_api("POST", "https://x.io/graphql", operation_names=("ListUsers",))
+    s.add_api("POST", "https://x.io/graphql", operation_names=("CreateUser",))
+
+    assert s.api_endpoints[0].operation_names == {"ListUsers", "CreateUser"}
+    assert s.export()["api_endpoints"][0]["operation_names"] == [
+        "CreateUser", "ListUsers"
+    ]
+
+
 def test_source_keeps_strongest_evidence():
     # js_bundle first, then network -> must end up "network" (strongest).
     s = EndpointStore()
     s.add_api("GET", "https://x.io/api/me", source="js_bundle")
     s.add_api("GET", "https://x.io/api/me", source="network", status=200)
     assert s.api_endpoints[0].source == "network"
+    assert s.api_endpoints[0].sources == {"js_bundle", "network"}
 
     # network first, then js_bundle -> must STAY "network".
     s2 = EndpointStore()

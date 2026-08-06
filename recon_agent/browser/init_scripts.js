@@ -102,6 +102,24 @@
     window.fetch = wrappedFetch;
   }
 
+  // ---- sendBeacon hook -----------------------------------------------------
+  // Beacon requests are commonly reported as a generic "other" resource type,
+  // so record their call site explicitly instead of broadening the network
+  // collector to every noisy browser-internal request.
+  if (navigator.sendBeacon && !navigator.sendBeacon.__reconWrapped) {
+    const origBeacon = navigator.sendBeacon.bind(navigator);
+    const wrappedBeacon = function (url, data) {
+      try {
+        pushCall({ type: "beacon", method: "POST", url: url || "" });
+      } catch (e) {
+        /* swallow */
+      }
+      return origBeacon(url, data);
+    };
+    wrappedBeacon.__reconWrapped = true;
+    navigator.sendBeacon = wrappedBeacon;
+  }
+
   // ---- XMLHttpRequest hook -------------------------------------------------
   // Stash method+url at open() time, emit at send() time so the entry is
   // recorded once per request (mirrors how the network listener sees it).

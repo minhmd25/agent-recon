@@ -2,7 +2,8 @@
 name = "recon-agent"
 version = "0.1.0"
 description = "Hybrid recon agent — Playwright does the deterministic 95%, an LLM is called only when intelligence is needed."
-requires-python = ">=3.11"
+readme = "README.md"
+requires-python = ">=3.10"
 dependencies = [
     "playwright==1.49.0",
     "pydantic==2.10.4",
@@ -23,6 +24,9 @@ recon-agent = "recon_agent.__main__:main"
 [tool.setuptools.packages.find]
 include = ["recon_agent*"]
 
+[tool.setuptools.package-data]
+"recon_agent.browser" = ["init_scripts.js"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -30,7 +34,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]

@@ -84,6 +84,22 @@ def template_path(
     # its index so _template_segment can protect everything at or before it.
     first_real = next((i for i, s in enumerate(segments) if s != ""), 0)
     min_slug_position = first_real + 1
+    # API namespaces commonly have many literal resource siblings
+    # (/api/users, /api/events, /api/orders). They are distinct endpoints, not
+    # high-cardinality content slugs. Protect the resource segment while still
+    # allowing deeper values such as /api/posts/<article-slug> to collapse.
+    first_value = segments[first_real].lower() if first_real < len(segments) else ""
+    if first_value in {"api", "rest", "ajax", "graphql"} or re.fullmatch(
+        r"v\d+", first_value
+    ):
+        min_slug_position = first_real + 2
+        version_position = first_real + 1
+        if (
+            first_value == "api"
+            and version_position < len(segments)
+            and re.fullmatch(r"v\d+", segments[version_position].lower())
+        ):
+            min_slug_position = first_real + 3
     last_real = max((i for i, s in enumerate(segments) if s != ""), default=-1)
     out: list[str] = []
     for position, seg in enumerate(segments):

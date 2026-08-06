@@ -74,6 +74,15 @@ class TestTemplatePath:
                for s in ("a-b", "c-d", "e-f")}
         assert out == {"/posts/{slug}"}
 
+    def test_api_resource_names_are_not_collapsed_as_slugs(self):
+        assert template_path("/api/events", sibling_counts={2: 50}) == "/api/events"
+        assert template_path(
+            "/api/v1/notifications", sibling_counts={3: 50}
+        ) == "/api/v1/notifications"
+        assert template_path(
+            "/api/posts/hello-world", sibling_counts={3: 50}
+        ) == "/api/posts/{slug}"
+
 
 class TestNormalizeUrl:
     def test_strips_fragment_for_normal_url(self):

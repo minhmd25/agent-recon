@@ -134,9 +134,14 @@ class ReconConfig(BaseModel):
         return self
 
     @classmethod
-    def from_yaml(cls, path: str) -> ReconConfig:
+    def from_yaml(cls, path: str, *, target_url: str | None = None) -> ReconConfig:
         import yaml  # PyYAML ships with most envs; listed as a dep
 
         with open(path, encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
+        # Apply the CLI target before validation/finalization. This ensures an
+        # invalid override is rejected and an implicit scope host is derived from
+        # the new target rather than retained from the YAML target.
+        if target_url is not None:
+            data["target_url"] = target_url
         return cls(**data).finalize()

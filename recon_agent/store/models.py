@@ -29,7 +29,9 @@ class ApiEndpoint:
     param_names: tuple[str, ...] = ()                        # sorted query+body keys
     resource_type: str = "xhr"        # xhr | fetch | websocket | document | other
     status_codes: set[int] = field(default_factory=set)     # observed: {200, 401}
-    source: str = "network"           # network | js_bundle | dom_attr
+    operation_names: set[str] = field(default_factory=set) # GraphQL/RPC operations
+    source: str = "network"           # network | api_spec | dom_attr | js_bundle
+    sources: set[str] = field(default_factory=set)         # all observed provenance
     category: str | None = None       # filled later by the LLM classifier
 
     def key(self) -> str:
@@ -39,11 +41,13 @@ class ApiEndpoint:
     # real (the app actually called it). A DOM attribute is weaker, and a regex
     # guess pulled from a JS bundle is the weakest (may be dead code / a template
     # fragment). When the same endpoint is seen multiple ways, keep the strongest.
-    _SOURCE_RANK = {"network": 3, "dom_attr": 2, "js_bundle": 1}
+    _SOURCE_RANK = {"network": 4, "api_spec": 3, "dom_attr": 2, "js_bundle": 1}
 
     def merge(self, other: ApiEndpoint) -> None:
         """Fold another observation of the same endpoint into this one."""
         self.status_codes |= other.status_codes
+        self.operation_names |= other.operation_names
+        self.sources |= other.sources
         for ex in other.raw_examples:
             if ex not in self.raw_examples and len(self.raw_examples) < 5:
                 self.raw_examples.append(ex)

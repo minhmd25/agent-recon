@@ -72,6 +72,15 @@ class EndpointStore:
             max_distinct=self.max_distinct,
         )
 
+    def canonical_url(self, url: str) -> str:
+        """Return the store's canonical URL key for crawl-queue de-duplication.
+
+        Keeping queue normalization here makes crawl convergence use the same
+        rules as endpoint de-duplication (IDs, dates, query values and slug
+        cardinality) instead of maintaining a subtly different second engine.
+        """
+        return self._normalize(url)
+
     # ---- API endpoints -------------------------------------------------------
 
     def add_api(
@@ -83,6 +92,7 @@ class EndpointStore:
         status: int | None = None,
         source: str = "network",
         param_names: tuple[str, ...] = (),
+        operation_names: tuple[str, ...] = (),
     ) -> ApiEndpoint:
         template_url = self._normalize(url)
         # Derive param_names deterministically so the dedup key is independent of
@@ -101,7 +111,9 @@ class EndpointStore:
             param_names=all_params,
             resource_type=resource_type,
             status_codes={status} if status is not None else set(),
+            operation_names=set(operation_names),
             source=source,
+            sources={source},
         )
         existing = self._api.get(ep.key())
         if existing:
@@ -200,6 +212,8 @@ class EndpointStore:
         def api_to_dict(ep: ApiEndpoint) -> dict:
             d = asdict(ep)
             d["status_codes"] = sorted(ep.status_codes)
+            d["operation_names"] = sorted(ep.operation_names)
+            d["sources"] = sorted(ep.sources)
             d["param_names"] = list(ep.param_names)
             return d
 

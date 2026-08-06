@@ -129,13 +129,23 @@ DOM_EXTRACT_JS = r"""
   const buttonEls = document.querySelectorAll(
     "button, input[type=button], input[type=submit], [role=button], [onclick]"
   );
-  const buttons = Array.prototype.map.call(buttonEls, (b) => ({
-    text: (b.textContent || b.value || "").trim().slice(0, 200),
-    type: (b.getAttribute("type") || b.tagName.toLowerCase()).toLowerCase(),
-    onclick: b.getAttribute("onclick") || "",
-    selector: generateSelector(b),
-    aria: b.getAttribute("aria-label") || "",
-  }));
+  const buttons = Array.prototype.map.call(buttonEls, (b) => {
+    const tag = b.tagName.toLowerCase();
+    const declaredType = (b.getAttribute("type") || "").toLowerCase();
+    const submitsForm = Boolean(b.closest("form") || b.getAttribute("form")) && (
+      (tag === "button" && (!declaredType || declaredType === "submit")) ||
+      (tag === "input" && (declaredType === "submit" || declaredType === "image"))
+    );
+    return {
+      text: (b.textContent || b.value || "").trim().slice(0, 200),
+      type: (declaredType || tag).toLowerCase(),
+      onclick: b.getAttribute("onclick") || "",
+      selector: generateSelector(b),
+      aria: b.getAttribute("aria-label") || "",
+      submits_form: submitsForm,
+      global_control: Boolean(b.closest("nav, header")),
+    };
+  });
 
   // ---- standalone inputs (not necessarily inside a <form>) ---------------
   const inputEls = document.querySelectorAll("input, select, textarea");

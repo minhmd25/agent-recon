@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -70,8 +71,57 @@ class _Handler(BaseHTTPRequestHandler):
             body = (_SPA_DIR / "app.js").read_bytes()
             return self._send(200, body, "application/javascript")
 
+        if path == "/static/lazy.js":
+            body = (_SPA_DIR / "lazy.js").read_bytes()
+            return self._send(200, body, "application/javascript")
+
+        if path == "/static/worker.js":
+            body = (_SPA_DIR / "worker.js").read_bytes()
+            return self._send(200, body, "application/javascript")
+
+        if path == "/frame-page":
+            body = b"<html><body><script>fetch('/api/frame/loaded')</script></body></html>"
+            return self._send(200, body, "text/html")
+
+        if path == "/popup-page":
+            body = b"<html><body><script>fetch('/api/popup/loaded')</script></body></html>"
+            return self._send(200, body, "text/html")
+
         if path == "/robots.txt":
             return self._send(200, b"User-agent: *\nDisallow: /private\n", "text/plain")
+
+        if path == "/sitemap.xml":
+            body = (
+                f'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                f"<url><loc>http://127.0.0.1:{self.server.server_port}/sitemap-only</loc></url>"
+                "</urlset>"
+            ).encode()
+            return self._send(200, body, "application/xml")
+
+        if path == "/openapi.json":
+            body = json.dumps(
+                {
+                    "openapi": "3.0.3",
+                    "paths": {
+                        "/api/spec-only/{id}": {
+                            "get": {"parameters": [{"name": "id", "in": "path"}]},
+                            "post": {
+                                "requestBody": {
+                                    "content": {
+                                        "application/json": {
+                                            "schema": {
+                                                "type": "object",
+                                                "properties": {"name": {"type": "string"}},
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            ).encode()
+            return self._send(200, body, "application/json")
 
         # Protected resources: require the session cookie.
         if path == "/dashboard-secret" or path.startswith("/api/v1/secret/"):
@@ -101,6 +151,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        self.server.request_counts[path] += 1
 
         if path == "/login":
             length = int(self.headers.get("Content-Length", 0) or 0)
@@ -126,7 +177,7 @@ class _Handler(BaseHTTPRequestHandler):
                               b'type="password"></form></body></html>',
                               "text/html")
 
-        if path.startswith("/api/"):
+        if path.startswith("/api/") or path == "/graphql":
             return self._send(200, json.dumps({"created": True}).encode(),
                               "application/json")
         return self._send(404, b"not found", "text/plain")
@@ -135,12 +186,17 @@ class _Handler(BaseHTTPRequestHandler):
 class FixtureServer:
     def __init__(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.request_counts = Counter()
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def request_counts(self):
+        return self.httpd.request_counts
 
     def __enter__(self) -> FixtureServer:
         self.thread.start()

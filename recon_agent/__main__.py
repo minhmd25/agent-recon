@@ -21,9 +21,7 @@ from .orchestrator import ReconOrchestrator
 
 def build_config(args: argparse.Namespace) -> ReconConfig:
     if args.config:
-        config = ReconConfig.from_yaml(args.config)
-        if args.url:
-            config.target_url = args.url
+        config = ReconConfig.from_yaml(args.config, target_url=args.url)
     else:
         if not args.url:
             raise SystemExit("error: provide --url or --config")
@@ -75,7 +73,9 @@ def build_config(args: argparse.Namespace) -> ReconConfig:
     elif args.quiet:
         config.log_level = "warning"
 
-    return config.finalize()
+    # CLI overrides mutate an already-built model. Re-validate the final shape so
+    # command-line values get the same guarantees as YAML/model construction.
+    return ReconConfig.model_validate(config.model_dump()).finalize()
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

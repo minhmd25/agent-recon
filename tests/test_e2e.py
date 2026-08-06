@@ -28,6 +28,9 @@ async def test_full_pipeline_offline(tmp_path):
 
         result = await ReconOrchestrator(config).run()
 
+        # A form submit must not be repeated by the generic button crawler.
+        assert server.request_counts["/api/v1/users/invite"] == 1
+
     export = result["export"]
     endpoints = export["api_endpoints"]
     templates = {e["url_template"] for e in endpoints}
@@ -53,6 +56,42 @@ async def test_full_pipeline_offline(tmp_path):
 
     # --- inline-JS regex extraction found a non-navigated endpoint -----------
     assert "/api/secret/keys" in joined or "/api/v1/profile" in joined, templates
+    assert any(t.endswith("/api/dom-only") for t in templates), templates
+    assert any(t.endswith("/api/lazy/declared") for t in templates), templates
+    assert any(
+        e["method"] == "GET" and e["url_template"].endswith("/api/spec-only/{id}")
+        for e in endpoints
+    )
+    assert any(
+        e["method"] == "POST" and e["url_template"].endswith("/api/spec-only/{id}")
+        for e in endpoints
+    )
+    assert any(t.endswith("/sitemap-only") for t in templates), templates
+    assert not any(t.endswith("/swagger.json") for t in templates), templates
+    assert any(t.endswith("/api/modal/deep") for t in net_templates), net_templates
+    assert any(
+        e["method"] == "POST" and e["url_template"].endswith("/api/beacon")
+        for e in endpoints
+    )
+    assert any(
+        e["resource_type"] == "eventsource" and e["url_template"].endswith("/api/events")
+        for e in endpoints
+    )
+    assert any(
+        e["method"] == "POST"
+        and e["url_template"].endswith("/graphql")
+        and "DashboardSummary" in e["operation_names"]
+        for e in endpoints
+    )
+    for suffix in (
+        "/api/frame/loaded",
+        "/api/popup/loaded",
+        "/api/worker/loaded",
+        "/api/scroll/lazy",
+        "/api/route/dashboard",
+        "/api/route/users",
+    ):
+        assert any(t.endswith(suffix) for t in net_templates), (suffix, net_templates)
 
     # --- NO duplicate endpoints (dedup key must be caller-independent) --------
     keys = [f"{e['method']} {e['url_template']} {e['param_names']}" for e in endpoints]

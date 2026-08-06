@@ -14,13 +14,15 @@ additionally abort them with a single route — see engine.py).
 
 from __future__ import annotations
 
+import json
+import re
 from urllib.parse import urlparse
 
 from ..safety.scope import ScopeGuard
 from ..store.endpoint_store import EndpointStore
 
 # Resource types that are "real" recon targets vs static noise.
-_INTERESTING = {"xhr", "fetch", "websocket", "document"}
+_INTERESTING = {"xhr", "fetch", "websocket", "eventsource", "document"}
 
 
 def _param_names(url: str, post_data: str | None) -> tuple[str, ...]:
@@ -40,13 +42,37 @@ def _param_names(url: str, post_data: str | None) -> tuple[str, ...]:
         stripped = post_data.strip()
         if stripped.startswith("{"):
             try:
-                import json
-
                 obj = json.loads(stripped)
                 if isinstance(obj, dict):
                     names.update(str(k) for k in obj.keys())
             except Exception:
                 pass
+    return tuple(sorted(names))
+
+
+def _operation_names(post_data: str | None) -> tuple[str, ...]:
+    """Extract GraphQL operation names from single or batched JSON payloads."""
+    if not post_data:
+        return ()
+    try:
+        payload = json.loads(post_data)
+    except (TypeError, ValueError):
+        return ()
+    items = payload if isinstance(payload, list) else [payload]
+    names: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("operationName"):
+            names.add(str(item["operationName"]))
+            continue
+        query = item.get("query")
+        if isinstance(query, str):
+            match = re.search(
+                r"\b(?:query|mutation|subscription)\s+([A-Za-z_]\w*)", query
+            )
+            if match:
+                names.add(match.group(1))
     return tuple(sorted(names))
 
 
@@ -56,10 +82,23 @@ class NetworkCollector:
     def __init__(self, store: EndpointStore, scope: ScopeGuard):
         self.store = store
         self.scope = scope
+        self.script_urls: set[str] = set()
+        self._attached_pages: set[int] = set()
 
-    def attach(self, page) -> None:
-        page.on("request", self._on_request)
-        page.on("response", self._on_response)
+    def attach_context(self, context) -> None:
+        """Capture traffic from every page/frame/worker in the browser context."""
+        context.on("request", self._on_request)
+        context.on("response", self._on_response)
+        context.on("page", self.attach_page)
+        for page in context.pages:
+            self.attach_page(page)
+
+    def attach_page(self, page) -> None:
+        """Attach page-only events (currently WebSocket) exactly once."""
+        marker = id(page)
+        if marker in self._attached_pages:
+            return
+        self._attached_pages.add(marker)
         page.on("websocket", self._on_websocket)
 
     # --- handlers (sync callbacks; Playwright invokes them) -------------------
@@ -70,14 +109,19 @@ class NetworkCollector:
             if not self.scope.in_scope(url):
                 return
             rtype = request.resource_type
+            if rtype == "script":
+                self.script_urls.add(url)
+                return
             if rtype not in _INTERESTING:
                 return
+            method = "WS" if rtype == "websocket" else request.method
             self.store.add_api(
-                request.method,
+                method,
                 url,
                 resource_type=rtype,
                 source="network",
                 param_names=_param_names(url, request.post_data),
+                operation_names=_operation_names(request.post_data),
             )
         except Exception:
             # Never let a collector error break navigation.
@@ -89,9 +133,13 @@ class NetworkCollector:
             if not self.scope.in_scope(url):
                 return
             req = response.request
+            if req.resource_type == "script":
+                self.script_urls.add(url)
+                return
             if req.resource_type not in _INTERESTING:
                 return
-            self.store.attach_status(req.method, url, response.status)
+            method = "WS" if req.resource_type == "websocket" else req.method
+            self.store.attach_status(method, url, response.status)
         except Exception:
             pass
 
@@ -99,7 +147,7 @@ class NetworkCollector:
         try:
             if not self.scope.in_scope(ws.url):
                 return
-            self.store.add_api("GET", ws.url, resource_type="websocket", source="network")
+            self.store.add_api("WS", ws.url, resource_type="websocket", source="network")
         except Exception:
             pass
 
@@ -127,7 +175,12 @@ async def drain_init_calls(page, store: EndpointStore, scope: ScopeGuard) -> Non
             abs_url = url
         if not scope.in_scope(abs_url):
             continue
-        rtype = "websocket" if call.get("type") == "websocket" else "xhr"
+        call_type = call.get("type") or "xhr"
+        rtype = {
+            "fetch": "fetch",
+            "websocket": "websocket",
+            "beacon": "beacon",
+        }.get(call_type, "xhr")
         store.add_api(
             call.get("method", "GET") or "GET",
             abs_url,

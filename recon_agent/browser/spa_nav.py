@@ -16,16 +16,22 @@ are flagged for the LLM (UC4, v1.1); we do not click blindly.
 
 from __future__ import annotations
 
+from urllib.parse import urljoin, urlparse
+
 from ..config import ReconConfig
 from ..logsetup import get_logger
 from ..safety.guards import should_skip_interaction
 from ..safety.rate_limit import RateLimiter
 from ..store.endpoint_store import EndpointStore
 from ..store.models import ActionLog
+from ..store.normalize import has_repeating_segments, is_static_asset
 from .collectors import drain_init_calls, drain_routes
 from .dom_extract import extract_interactions, parse_forms
 
 log = get_logger("crawl")
+
+_MAX_STATE_ROUNDS = 3
+_MAX_SCROLL_PASSES = 2
 
 
 class SpaNavigator:
@@ -44,7 +50,7 @@ class SpaNavigator:
         # on_form(form) -> awaitable: called for each discovered form (Phase 3 hook)
         self.on_form = on_form
         self._pages_visited = 0
-        self._clicked_selectors: set[str] = set()
+        self._clicked_interactions: set[str] = set()
 
     @property
     def page(self):
@@ -68,9 +74,14 @@ class SpaNavigator:
             target, depth = queue.pop(0)
             if depth > self.config.budget.max_depth:
                 continue
-            if target in seen_targets:
+            target_key = self.store.canonical_url(target)
+            if target_key in seen_targets:
                 continue
-            seen_targets.add(target)
+            seen_targets.add(target_key)
+            if not self.engine.scope.in_scope(target):
+                continue
+            if not self.engine.scope.allowed_by_robots(target):
+                continue
 
             await self.rate.acquire()
             log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
@@ -84,8 +95,8 @@ class SpaNavigator:
             # harvest forms + clickables at this route
             new_routes = await self._explore_current(base_state, depth)
             for r in new_routes:
-                full = self._to_navigable(r, base_url)
-                if full and full not in seen_targets:
+                full = self._to_navigable(r, base_state)
+                if full and self.store.canonical_url(full) not in seen_targets:
                     queue.append((full, depth + 1))
 
     async def _visit_base(self, url: str) -> None:
@@ -98,12 +109,12 @@ class SpaNavigator:
         - Plain server route / shell: goto.
         - In-app absolute path: pushState + popstate.
         """
-        from urllib.parse import urlparse
-
         if url.startswith(("http://", "https://")):
             parsed = urlparse(url)
             if parsed.fragment:
                 shell = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
+                if parsed.query:
+                    shell += "?" + parsed.query
                 if self.page.url.split("#")[0] != shell:
                     await self.engine.goto(shell)
                 frag = parsed.fragment
@@ -131,51 +142,96 @@ class SpaNavigator:
         state, so (a) the landed API URL is not mis-recorded as a UI route and
         (b) the next interaction operates on the correct page, not a stale one.
         """
+        await self._reveal_lazy_content()
         raw = await extract_interactions(self.page)
+        discovered: list[str] = []
 
-        # 1. drain SPA route changes + init-script calls BEFORE any interaction,
-        #    so we attribute them to this clean base state.
-        await drain_init_calls(self.page, self.store, self.engine.scope)
-        discovered: list[str] = list(await drain_routes(self.page, self.store))
+        # A small fixed-point loop catches controls/forms revealed by a modal or
+        # accordion click without building a full UI-state graph. Stop as soon as
+        # the distilled DOM shape is stable, with a hard cap for animated apps.
+        for _ in range(_MAX_STATE_ROUNDS):
+            await drain_init_calls(self.page, self.store, self.engine.scope)
+            discovered.extend(await drain_routes(self.page, self.store))
 
-        # 2. links -> route queue (deterministic, no click needed)
-        for link in raw.get("links", []):
-            href = link.get("href")
-            if href:
-                discovered.append(href)
+            for candidate in raw.get("api_endpoints", []):
+                full = urljoin(self.page.url, str(candidate))
+                if self.engine.scope.in_scope(full) and self.engine.scope.allowed_by_robots(full):
+                    self.store.add_api("GET", full, source="dom_attr")
 
-        # 3. forms -> store + Phase-3 hook. A submit may navigate away (e.g. a GET
-        #    search form), so restore base afterwards.
-        for form in parse_forms(raw, action_base=self.page.url):
-            stored = self.store.add_form(form)
-            if self.on_form is not None:
-                await self.on_form(stored)
+            for link in raw.get("links", []):
+                href = link.get("href")
+                if href:
+                    discovered.append(href)
+
+            # A submit may navigate away (e.g. a GET search form), so restore the
+            # route before processing the remaining controls from this snapshot.
+            for form in parse_forms(raw, action_base=self.page.url):
+                stored = self.store.add_form(form)
+                if self.on_form is not None:
+                    await self.on_form(stored)
+                    if not await self._at_base(base_state):
+                        await self._restore(base_state)
+
+            for btn in raw.get("buttons", []):
+                text = (btn.get("text") or "") + " " + (btn.get("aria") or "")
+                selector = btn.get("selector")
+                # Forms were handled immediately above. Clicking their submit
+                # control again would duplicate mutations.
+                if btn.get("submits_form"):
+                    continue
+                if not selector:
+                    continue
+                # Header/nav controls are normally shared by every route; content
+                # controls are keyed by route so the same local ID can reveal
+                # different APIs on different screens.
+                interaction_key = (
+                    selector
+                    if btn.get("global_control")
+                    else f"{self.store.canonical_url(base_state)}::{selector}"
+                )
+                if interaction_key in self._clicked_interactions:
+                    continue
+                self._clicked_interactions.add(interaction_key)
+                skip, reason = should_skip_interaction(text, self.config.safety.safe_mode)
+                if skip:
+                    self.store.log_action(
+                        ActionLog(kind="click", target=selector, detail=text.strip(),
+                                  performed=False, reason=reason)
+                    )
+                    continue
+                await self._safe_click(selector, text.strip())
+                await drain_init_calls(self.page, self.store, self.engine.scope)
+                discovered.extend(await drain_routes(self.page, self.store))
                 if not await self._at_base(base_state):
                     await self._restore(base_state)
 
-        # 4. click buttons/role=button to reveal hidden endpoints (aggressive),
-        #    skipping logout always and destructive in safe-mode.
-        for btn in raw.get("buttons", []):
-            text = (btn.get("text") or "") + " " + (btn.get("aria") or "")
-            selector = btn.get("selector")
-            if not selector or selector in self._clicked_selectors:
-                continue
-            skip, reason = should_skip_interaction(text, self.config.safety.safe_mode)
-            if skip:
-                self.store.log_action(
-                    ActionLog(kind="click", target=selector, detail=text.strip(),
-                              performed=False, reason=reason)
-                )
-                continue
-            self._clicked_selectors.add(selector)
-            await self._safe_click(selector, text.strip())
-            # a click may push a route or fire calls — collect, then restore.
-            await drain_init_calls(self.page, self.store, self.engine.scope)
-            discovered.extend(await drain_routes(self.page, self.store))
-            if not await self._at_base(base_state):
-                await self._restore(base_state)
+            next_raw = await extract_interactions(self.page)
+            if next_raw == raw:
+                break
+            raw = next_raw
 
         return discovered
+
+    async def _reveal_lazy_content(self) -> None:
+        """Perform a bounded bottom scroll to trigger common lazy-load handlers."""
+        try:
+            for _ in range(_MAX_SCROLL_PASSES):
+                metrics = await self.page.evaluate(
+                    "() => ({height: document.documentElement.scrollHeight, "
+                    "viewport: window.innerHeight})"
+                )
+                if metrics["height"] <= metrics["viewport"]:
+                    break
+                before = metrics["height"]
+                await self.page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+                await self.page.wait_for_timeout(100)
+                after = await self.page.evaluate("() => document.documentElement.scrollHeight")
+                if after <= before:
+                    break
+            await self.page.evaluate("() => window.scrollTo(0, 0)")
+        except Exception:
+            # Scrolling is opportunistic and must not break route exploration.
+            pass
 
     async def _at_base(self, base_state: str) -> bool:
         """True if the page is still on the base route we are exploring."""
@@ -213,19 +269,21 @@ class SpaNavigator:
 
     def _to_navigable(self, href: str, base_url: str) -> str | None:
         """Decide if a discovered href should be queued, and in what form."""
-        from urllib.parse import urlparse
-
         if not href:
             return None
-        # in-scope only
-        if href.startswith(("http://", "https://")):
-            if not self.engine.scope.in_scope(href):
-                return None
-            return href
-        if href.startswith("#"):
-            # hash route -> navigate live as a path
-            return href
-        if href.startswith("/"):
-            base = urlparse(base_url)
-            return f"{base.scheme}://{base.netloc}{href}"
-        return None
+        href = href.strip()
+        # Hash-router links belong to the configured SPA shell. Resolving them
+        # against every server route creates duplicate states such as
+        # /server-page#/users and /panel#/users for the same application route.
+        resolution_base = self.config.target_url if href.startswith("#") else base_url
+        full = urljoin(resolution_base, href)
+        parsed = urlparse(full)
+        if parsed.scheme not in {"http", "https"}:
+            return None
+        if not self.engine.scope.in_scope(full):
+            return None
+        if not self.engine.scope.allowed_by_robots(full):
+            return None
+        if is_static_asset(full) or has_repeating_segments(parsed.path):
+            return None
+        return full

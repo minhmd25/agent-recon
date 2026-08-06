@@ -1,0 +1,1 @@
+fetch("/api/worker/loaded");

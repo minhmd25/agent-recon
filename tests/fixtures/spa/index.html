@@ -14,9 +14,15 @@
     <button id="logout-btn">Đăng xuất</button>
     <button id="load-more" data-action="/api/items?page=2">Load more</button>
     <button id="open-panel">Open Panel</button>
+    <button id="open-modal">Open Modal</button>
+    <button id="send-beacon">Send Beacon</button>
+    <button id="open-popup">Open Popup</button>
   </nav>
 
   <main id="app">loading…</main>
+  <div data-api="/api/dom-only" hidden></div>
+  <iframe src="/frame-page" title="fixture frame"></iframe>
+  <div style="height: 1200px"></div>
 
   <!-- inline endpoints for the regex/JS extractor -->
   <script>

@@ -33,6 +33,7 @@ test-results/
 
 # Markdown docs/reports requested to stay local
 *.md
+!/README.md
 
 # Local config, secrets, credentials, auth/session state
 .env
