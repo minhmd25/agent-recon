@@ -27,6 +27,8 @@ safety:
 budget:                     # convergence limits (NOT safety) — keep these
   max_pages: 500
   max_depth: 6
+  max_interactions_per_page: 50
+  max_consecutive_interaction_failures: 5
   max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
   max_llm_calls: 200
   max_llm_tokens: 500000

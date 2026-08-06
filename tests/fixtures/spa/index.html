@@ -3,6 +3,27 @@
 <head>
   <meta charset="utf-8" />
   <title>Recon Fixture SPA</title>
+  <style>
+    .fixture-modal {
+      position: fixed;
+      z-index: 1000;
+      inset: 20% 25%;
+      background: white;
+      border: 1px solid #333;
+      padding: 2rem;
+    }
+    .fixture-backdrop {
+      position: fixed;
+      z-index: 999;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+    }
+    .fixture-modal-close {
+      position: absolute;
+      top: 0.5rem;
+      right: 0.5rem;
+    }
+  </style>
 </head>
 <body>
   <nav>
@@ -11,12 +32,17 @@
     <a href="#/post/hello-world">Post Hello</a>
     <a href="#/post/another-story">Post Another</a>
     <a href="/server-page">Server Page</a>
+    <a href="/anchor-page#section-one">Article section</a>
     <button id="logout-btn">Đăng xuất</button>
     <button id="load-more" data-action="/api/items?page=2">Load more</button>
     <button id="open-panel">Open Panel</button>
     <button id="open-modal">Open Modal</button>
     <button id="send-beacon">Send Beacon</button>
     <button id="open-popup">Open Popup</button>
+    <button id="open-generic-dialog">Open Dialog</button>
+    <button id="background-after-dialog">Background Action</button>
+    <button id="hidden-control" style="display: none">Hidden Action</button>
+    <button id="disabled-control" disabled>Disabled Action</button>
   </nav>
 
   <main id="app">loading…</main>

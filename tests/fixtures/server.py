@@ -87,6 +87,15 @@ class _Handler(BaseHTTPRequestHandler):
             body = b"<html><body><script>fetch('/api/popup/loaded')</script></body></html>"
             return self._send(200, body, "text/html")
 
+        if path == "/anchor-page":
+            body = (
+                b"<html><body><nav><a href='#section-one'>One</a>"
+                b"<a href='#section-two'>Two</a></nav>"
+                b"<h2 id='section-one'>One</h2><h2 id='section-two'>Two</h2>"
+                b"</body></html>"
+            )
+            return self._send(200, body, "text/html")
+
         if path == "/robots.txt":
             return self._send(200, b"User-agent: *\nDisallow: /private\n", "text/plain")
 
@@ -139,6 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
                               "application/json")
 
         if path.startswith("/api/"):
+            self.server.request_counts[path] += 1
             code = 401 if path == "/api/secret/keys" else 200
             return self._send(code, json.dumps({"ok": code == 200}).encode(),
                               "application/json")

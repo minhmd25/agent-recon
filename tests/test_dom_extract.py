@@ -1,0 +1,58 @@
+"""Live-browser contracts for generic interactability and modal detection."""
+
+import pytest
+from playwright.async_api import async_playwright
+
+from recon_agent.browser.dom_extract import extract_interactions
+
+
+@pytest.mark.asyncio
+async def test_extract_interactions_scopes_semantic_and_visual_modals():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page(viewport={"width": 1200, "height": 800})
+        try:
+            await page.set_content(
+                """
+                <button id="background">Background</button>
+                <button id="hidden" style="display:none">Hidden</button>
+                <button id="disabled" disabled>Disabled</button>
+                <section id="offer" role="dialog" aria-modal="true"
+                         style="position:fixed;z-index:50;inset:20%;background:white">
+                  <button id="close" aria-label="Close">×</button>
+                  <button id="cta">Continue</button>
+                </section>
+                """
+            )
+            raw = await extract_interactions(page)
+            buttons = {item["selector"]: item for item in raw["buttons"]}
+
+            assert raw["active_modal"]["selector"] == "#offer"
+            assert raw["active_modal"]["semantic"] is True
+            assert buttons["#close"]["in_active_modal"] is True
+            assert buttons["#close"]["is_modal_close"] is True
+            assert buttons["#cta"]["in_active_modal"] is True
+            assert buttons["#background"]["in_active_modal"] is False
+            assert buttons["#hidden"]["visible"] is False
+            assert buttons["#disabled"]["enabled"] is False
+
+            # Custom UI libraries often expose no dialog ARIA role: a fixed
+            # backdrop plus centered child surface must still be recognized.
+            await page.set_content(
+                """
+                <style>
+                  #overlay { position:fixed;z-index:90;inset:0;background:#0008 }
+                  #surface { position:absolute;inset:20%;background:white }
+                </style>
+                <div id="overlay">
+                  <div id="surface"><button id="visual-close" data-close>×</button></div>
+                </div>
+                """
+            )
+            raw = await extract_interactions(page)
+
+            assert raw["active_modal"]["selector"] == "#surface"
+            assert raw["active_modal"]["semantic"] is False
+            assert raw["buttons"][0]["is_modal_close"] is True
+        finally:
+            await browser.close()

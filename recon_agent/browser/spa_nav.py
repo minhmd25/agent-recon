@@ -10,8 +10,9 @@ from a known base state:
   4. Restore: history.back()/reload base; hard-reload if state is lost.
   5. Newly discovered routes are queued (normalized & deduped by the store).
 
-Budget (max_pages/max_depth) makes this converge. Wizards/modals with deep state
-are flagged for the LLM (UC4, v1.1); we do not click blindly.
+Page, interaction, and failure budgets make this converge. Every interaction is
+followed by a fresh DOM snapshot so stale controls and overlays cannot create a
+click/scroll loop.
 """
 
 from __future__ import annotations
@@ -30,8 +31,11 @@ from .dom_extract import extract_interactions, parse_forms
 
 log = get_logger("crawl")
 
-_MAX_STATE_ROUNDS = 3
 _MAX_SCROLL_PASSES = 2
+
+_CLICK_OK = "ok"
+_CLICK_FAILED = "failed"
+_CLICK_TARGET_CLOSED = "target_closed"
 
 
 class SpaNavigator:
@@ -51,6 +55,10 @@ class SpaNavigator:
         self.on_form = on_form
         self._pages_visited = 0
         self._clicked_interactions: set[str] = set()
+        self._handled_forms: set[str] = set()
+        self._escaped_modals: set[str] = set()
+        self._modal_close_attempts: dict[str, int] = {}
+        self._abort_crawl = False
 
     @property
     def page(self):
@@ -70,7 +78,11 @@ class SpaNavigator:
                 queue.append((s, 0))
         seen_targets: set[str] = set()
 
-        while queue and self._pages_visited < self.config.budget.max_pages:
+        while (
+            queue
+            and not self._abort_crawl
+            and self._pages_visited < self.config.budget.max_pages
+        ):
             target, depth = queue.pop(0)
             if depth > self.config.budget.max_depth:
                 continue
@@ -82,11 +94,45 @@ class SpaNavigator:
                 continue
             if not self.engine.scope.allowed_by_robots(target):
                 continue
+            if is_static_asset(target):
+                log.debug("skip non-page resource: %s", target)
+                continue
+
+            if not await self._ensure_page():
+                self._abort_closed_browser(target)
+                break
 
             await self.rate.acquire()
             log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
                      self._pages_visited + 1, self.config.budget.max_pages)
-            await self._visit_base(target)
+            try:
+                await self._visit_base(target)
+            except Exception as exc:
+                if self._is_target_closed_error(exc):
+                    if await self._ensure_page():
+                        try:
+                            await self._visit_base(target)
+                        except Exception as retry_exc:
+                            exc = retry_exc
+                        else:
+                            exc = None
+                    else:
+                        self._abort_closed_browser(target)
+                        break
+                if exc is None:
+                    pass
+                else:
+                    reason = f"navigation error: {type(exc).__name__}"
+                    log.warning("skip %s (%s)", target, reason)
+                    self.store.log_action(
+                        ActionLog(
+                            kind="navigate",
+                            target=target,
+                            performed=False,
+                            reason=reason,
+                        )
+                    )
+                    continue
             self._pages_visited += 1
 
             # the actual settled URL is our base state for restore comparisons
@@ -142,14 +188,38 @@ class SpaNavigator:
         state, so (a) the landed API URL is not mis-recorded as a UI route and
         (b) the next interaction operates on the correct page, not a stale one.
         """
-        await self._reveal_lazy_content()
+        if not await self._ensure_page():
+            self._abort_closed_browser(base_state)
+            return []
+        if not await self._at_base(base_state):
+            await self._restore(base_state)
+            if self._abort_crawl:
+                return []
         raw = await extract_interactions(self.page)
+        if not raw.get("active_modal"):
+            await self._reveal_lazy_content()
+            raw = await extract_interactions(self.page)
         discovered: list[str] = []
 
-        # A small fixed-point loop catches controls/forms revealed by a modal or
-        # accordion click without building a full UI-state graph. Stop as soon as
-        # the distilled DOM shape is stable, with a hard cap for animated apps.
-        for _ in range(_MAX_STATE_ROUNDS):
+        failure_count = 0
+        max_interactions = max(0, self.config.budget.max_interactions_per_page)
+        max_failures = max(
+            1, self.config.budget.max_consecutive_interaction_failures
+        )
+
+        # One interaction per fresh snapshot is the central convergence rule:
+        # after a modal, route transition, re-render, or failed click we never
+        # continue walking stale ElementHandles from an earlier UI state.
+        for _ in range(max_interactions):
+            if not await self._ensure_page():
+                self._abort_closed_browser(base_state)
+                break
+            if not await self._at_base(base_state):
+                await self._restore(base_state)
+                if self._abort_crawl:
+                    break
+                raw = await extract_interactions(self.page)
+
             await drain_init_calls(self.page, self.store, self.engine.scope)
             discovered.extend(await drain_routes(self.page, self.store))
 
@@ -159,31 +229,155 @@ class SpaNavigator:
                     self.store.add_api("GET", full, source="dom_attr")
 
             for link in raw.get("links", []):
-                href = link.get("href")
+                href = self._link_candidate(link)
                 if href:
                     discovered.append(href)
 
-            # A submit may navigate away (e.g. a GET search form), so restore the
-            # route before processing the remaining controls from this snapshot.
-            for form in parse_forms(raw, action_base=self.page.url):
-                stored = self.store.add_form(form)
-                if self.on_form is not None:
-                    await self.on_form(stored, base_state)
+            # Store all form metadata, but only operate visible forms in the
+            # current interaction scope. A modal blocks background forms.
+            raw_forms = raw.get("forms", [])
+            forms = parse_forms(raw, action_base=self.page.url)
+            for form in forms:
+                self.store.add_form(form)
+
+            active_modal = raw.get("active_modal")
+            candidate = self._next_button(raw, base_state) if active_modal else None
+            if active_modal and candidate is None:
+                if await self._dismiss_modal_with_escape(active_modal, base_state):
+                    raw = await extract_interactions(self.page)
+                    failure_count = 0
+                    continue
+                # If Escape is unsupported, consider remaining controls inside
+                # the modal. The normal safety guard still blocks commercial or
+                # mutating actions; benign "Continue"-style controls can reveal
+                # deeper UI/API states across custom modal implementations.
+                candidate = self._next_button(
+                    raw,
+                    base_state,
+                    allow_non_close_modal=True,
+                )
+                if candidate is None:
+                    log.warning(
+                        "modal could not be dismissed; stop interactions on %s",
+                        base_state,
+                    )
+                    break
+
+            # On an unobstructed page, handle forms before ordinary buttons so
+            # a route with many controls cannot starve form endpoint discovery.
+            if not active_modal and self.on_form is not None:
+                form_pair = None
+                form_interaction_key = ""
+                for form_raw, form in zip(raw_forms, forms, strict=False):
+                    key = (
+                        f"{self.store.crawl_key(base_state)}::form::"
+                        f"{form.ui_selector}::{form.key()}"
+                    )
+                    if (
+                        form_raw.get("visible", True)
+                        and form_raw.get("enabled", True)
+                        and key not in self._handled_forms
+                    ):
+                        form_pair = (form_raw, form)
+                        form_interaction_key = key
+                        break
+                if form_pair is not None:
+                    _, form = form_pair
+                    self._handled_forms.add(form_interaction_key)
+                    await self.on_form(self.store.add_form(form), base_state)
+                    if not await self._at_base(base_state):
+                        await self._restore(base_state)
+                    raw = await extract_interactions(self.page)
+                    continue
+
+            if candidate is None and not active_modal:
+                candidate = self._next_button(raw, base_state)
+
+            if candidate is not None:
+                btn, interaction_key = candidate
+                selector = str(btn["selector"])
+                text = ((btn.get("text") or "") + " " + (btn.get("aria") or "")).strip()
+                self._clicked_interactions.add(interaction_key)
+                if btn.get("is_modal_close") and active_modal:
+                    signature = self._modal_state_key(active_modal, base_state)
+                    self._modal_close_attempts[signature] = (
+                        self._modal_close_attempts.get(signature, 0) + 1
+                    )
+                skip, reason = should_skip_interaction(
+                    text, self.config.safety.safe_mode
+                )
+                if skip:
+                    self.store.log_action(
+                        ActionLog(
+                            kind="click",
+                            target=selector,
+                            detail=text,
+                            performed=False,
+                            reason=reason,
+                        )
+                    )
+                    raw = await extract_interactions(self.page)
+                    continue
+
+                outcome = await self._safe_click(selector, text)
+                if outcome == _CLICK_TARGET_CLOSED:
+                    if not await self._ensure_page():
+                        self._abort_closed_browser(base_state)
+                        break
+                    await self._restore(base_state)
+                    failure_count += 1
+                elif outcome == _CLICK_FAILED:
+                    failure_count += 1
+                else:
+                    failure_count = 0
+                    await drain_init_calls(self.page, self.store, self.engine.scope)
+                    discovered.extend(await drain_routes(self.page, self.store))
                     if not await self._at_base(base_state):
                         await self._restore(base_state)
 
-            for btn in raw.get("buttons", []):
-                text = (btn.get("text") or "") + " " + (btn.get("aria") or "")
-                selector = btn.get("selector")
-                # Forms were handled immediately above. Clicking their submit
-                # control again would duplicate mutations.
-                if btn.get("submits_form"):
+                if failure_count >= max_failures:
+                    log.warning(
+                        "stop interactions on %s after %d consecutive failures",
+                        base_state,
+                        failure_count,
+                    )
+                    break
+                raw = await extract_interactions(self.page)
+                continue
+
+            if candidate is None:
+                break
+
+        return discovered
+
+    def _next_button(
+        self,
+        raw: dict,
+        base_state: str,
+        *,
+        allow_non_close_modal: bool = False,
+    ) -> tuple[dict, str] | None:
+        """Choose one visible control from the current DOM interaction scope."""
+        active_modal = raw.get("active_modal")
+        buttons = []
+        for btn in raw.get("buttons", []):
+            if btn.get("submits_form") or not btn.get("selector"):
+                continue
+            if not btn.get("visible", True) or not btn.get("enabled", True):
+                continue
+            if active_modal:
+                if not btn.get("in_active_modal"):
                     continue
-                if not selector:
+                if not btn.get("is_modal_close") and not allow_non_close_modal:
                     continue
-                # Header/nav controls are normally shared by every route; content
-                # controls are keyed by route so the same local ID can reveal
-                # different APIs on different screens.
+
+            selector = str(btn["selector"])
+            if btn.get("is_modal_close") and active_modal:
+                signature = self._modal_state_key(active_modal, base_state)
+                if self._modal_close_attempts.get(signature, 0) >= 2:
+                    continue
+                interaction_key = f"modal::{signature}::{selector}"
+            else:
                 interaction_key = (
                     selector
                     if btn.get("global_control")
@@ -191,26 +385,32 @@ class SpaNavigator:
                 )
                 if interaction_key in self._clicked_interactions:
                     continue
-                self._clicked_interactions.add(interaction_key)
-                skip, reason = should_skip_interaction(text, self.config.safety.safe_mode)
-                if skip:
-                    self.store.log_action(
-                        ActionLog(kind="click", target=selector, detail=text.strip(),
-                                  performed=False, reason=reason)
-                    )
-                    continue
-                await self._safe_click(selector, text.strip())
-                await drain_init_calls(self.page, self.store, self.engine.scope)
-                discovered.extend(await drain_routes(self.page, self.store))
-                if not await self._at_base(base_state):
-                    await self._restore(base_state)
+            buttons.append((btn, interaction_key))
 
-            next_raw = await extract_interactions(self.page)
-            if next_raw == raw:
-                break
-            raw = next_raw
+        buttons.sort(key=lambda item: not item[0].get("is_modal_close", False))
+        return buttons[0] if buttons else None
 
-        return discovered
+    def _modal_state_key(self, modal: dict, base_state: str) -> str:
+        """Scope modal convergence attempts to the route being explored."""
+        signature = str(modal.get("signature") or modal.get("selector") or "modal")
+        return f"{self.store.crawl_key(base_state)}::{signature}"
+
+    @staticmethod
+    def _link_candidate(link: dict) -> str | None:
+        """Return a navigable link state, excluding ordinary document anchors.
+
+        Plain ``#name`` links are ambiguous: they may be old-style SPA routes or
+        headings in a long article. DOM extraction resolves that ambiguity by
+        checking for a matching id/name. Cross-document section links are
+        collapsed to the document URL so one article is crawled once, not once
+        per heading. Explicit ``#/`` and ``#!`` router links are always retained.
+        """
+        if link.get("is_content_anchor"):
+            return None
+        if link.get("is_cross_document_anchor") and link.get("document_href"):
+            return str(link["document_href"])
+        href = link.get("href")
+        return str(href) if href else None
 
     async def _reveal_lazy_content(self) -> None:
         """Perform a bounded bottom scroll to trigger common lazy-load handlers."""
@@ -233,15 +433,96 @@ class SpaNavigator:
             # Scrolling is opportunistic and must not break route exploration.
             pass
 
+    async def _ensure_page(self) -> bool:
+        """Return whether the engine currently has a usable browser page."""
+        ensure = getattr(self.engine, "ensure_page", None)
+        if ensure is not None:
+            return bool(await ensure())
+        # Lightweight test/custom engines predate ensure_page. Preserve their
+        # contract while still detecting a Playwright-like closed page.
+        page = getattr(self.engine, "page", None)
+        if page is None:
+            return False
+        is_closed = getattr(page, "is_closed", None)
+        return not is_closed() if callable(is_closed) else True
+
+    @staticmethod
+    def _is_target_closed_error(exc: Exception) -> bool:
+        """Recognize Playwright close/disconnect failures across versions."""
+        name = type(exc).__name__.lower()
+        message = str(exc).lower()
+        return (
+            "targetclosed" in name
+            or "target page, context or browser has been closed" in message
+            or "page has been closed" in message
+            or "browser has been closed" in message
+            or "browser has been disconnected" in message
+        )
+
+    def _abort_closed_browser(self, target: str) -> None:
+        """Stop queue draining after Chromium/context becomes unrecoverable."""
+        if self._abort_crawl:
+            return
+        self._abort_crawl = True
+        reason = "browser/page closed; crawl stopped"
+        log.warning("%s at %s", reason, target)
+        self.store.log_action(
+            ActionLog(
+                kind="navigate",
+                target=target,
+                performed=False,
+                reason=reason,
+            )
+        )
+
+    async def _dismiss_modal_with_escape(self, modal: dict, base_state: str) -> bool:
+        """Try the platform-standard Escape dismissal once per modal state."""
+        signature = self._modal_state_key(modal, base_state)
+        if signature in self._escaped_modals:
+            return False
+        self._escaped_modals.add(signature)
+        try:
+            await self.page.keyboard.press("Escape")
+            await self.page.wait_for_timeout(50)
+            current = await extract_interactions(self.page)
+            dismissed = not current.get("active_modal")
+            self.store.log_action(
+                ActionLog(
+                    kind="dismiss",
+                    target=str(modal.get("selector") or "modal"),
+                    detail="Escape",
+                    performed=dismissed,
+                    reason="" if dismissed else "modal remained open",
+                )
+            )
+            return dismissed
+        except Exception as exc:
+            self.store.log_action(
+                ActionLog(
+                    kind="dismiss",
+                    target=str(modal.get("selector") or "modal"),
+                    detail="Escape",
+                    performed=False,
+                    reason=f"error: {type(exc).__name__}",
+                )
+            )
+            return False
+
     async def _at_base(self, base_state: str) -> bool:
         """True if the page is still on the base route we are exploring."""
         try:
+            is_closed = getattr(self.page, "is_closed", None)
+            if callable(is_closed) and is_closed():
+                return False
             return self.page.url == base_state or self.page.url.rstrip("/") == base_state.rstrip("/")
         except Exception:
             return False
 
     async def _restore(self, base_state: str) -> None:
         """Return to the base route after an interaction navigated away."""
+        if not await self._ensure_page():
+            self._abort_closed_browser(base_state)
+            return
         try:
             await self._visit_base(base_state)
         except Exception:
@@ -251,21 +532,45 @@ class SpaNavigator:
             except Exception:
                 pass
 
-    async def _safe_click(self, selector: str, label: str) -> None:
-        """Click a selector, tolerate failure, record the action."""
+    async def _safe_click(self, selector: str, label: str) -> str:
+        """Click one fresh, interactable control and return a typed outcome."""
         await self.rate.acquire()
         try:
             el = await self.page.query_selector(selector)
             if el is None:
-                return
+                self.store.log_action(
+                    ActionLog(
+                        kind="click",
+                        target=selector,
+                        detail=label,
+                        performed=False,
+                        reason="element missing after DOM refresh",
+                    )
+                )
+                return _CLICK_FAILED
+            if not await el.is_visible() or not await el.is_enabled():
+                self.store.log_action(
+                    ActionLog(
+                        kind="click",
+                        target=selector,
+                        detail=label,
+                        performed=False,
+                        reason="element is not interactable",
+                    )
+                )
+                return _CLICK_FAILED
             await el.click(timeout=3000)
             await self.engine.wait_settled()
             self.store.log_action(ActionLog(kind="click", target=selector, detail=label))
+            return _CLICK_OK
         except Exception as exc:
             self.store.log_action(
                 ActionLog(kind="click", target=selector, detail=label,
                           performed=False, reason=f"error: {type(exc).__name__}")
             )
+            if self._is_target_closed_error(exc):
+                return _CLICK_TARGET_CLOSED
+            return _CLICK_FAILED
 
     def _to_navigable(self, href: str, base_url: str) -> str | None:
         """Decide if a discovered href should be queued, and in what form."""

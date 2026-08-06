@@ -65,6 +65,10 @@ class BudgetConfig(BaseModel):
 
     max_pages: int = 500
     max_depth: int = 6
+    # UI-state convergence: re-snapshot after every click and stop a route when
+    # it keeps producing controls or click failures indefinitely.
+    max_interactions_per_page: int = 50
+    max_consecutive_interaction_failures: int = 5
     # Beyond this many distinct sibling values at one path position, treat the
     # segment as a parameter (collapse to {slug}) — kills calendar/faceted traps.
     max_distinct_per_segment: int = 12

@@ -50,8 +50,34 @@ class PlaywrightEngine:
             await self._context.route("**/*", self._scope_route)
 
         self.page = await self._context.new_page()
-        self.page.set_default_timeout(self.config.nav_timeout_ms)
-        self.collector.attach_page(self.page)
+        self._configure_page(self.page)
+
+    def _configure_page(self, page) -> None:
+        """Apply crawler defaults/listeners to a newly adopted browser page."""
+        page.set_default_timeout(self.config.nav_timeout_ms)
+        self.collector.attach_page(page)
+
+    async def ensure_page(self) -> bool:
+        """Keep a usable page when a tab closes; fail if Chromium is gone.
+
+        Popups and user-closed tabs are normal browser events. Reuse another
+        open tab when possible, otherwise create a fresh page in the existing
+        context. A disconnected browser/context is not recoverable here and is
+        reported to the navigator so it can stop instead of draining its queue.
+        """
+        try:
+            if self._browser is None or self._context is None:
+                return False
+            if not self._browser.is_connected():
+                return False
+            if self.page is not None and not self.page.is_closed():
+                return True
+            open_pages = [page for page in self._context.pages if not page.is_closed()]
+            self.page = open_pages[-1] if open_pages else await self._context.new_page()
+            self._configure_page(self.page)
+            return True
+        except Exception:
+            return False
 
     async def _scope_route(self, route) -> None:
         url = route.request.url

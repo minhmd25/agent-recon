@@ -84,6 +84,8 @@ safety:
 
 budget:
   max_pages: 50
+  max_interactions_per_page: 50
+  max_consecutive_interaction_failures: 5
 
 auth:
   enabled: false
@@ -93,6 +95,8 @@ llm:
 ```
 
 Nếu ứng dụng gọi API trên host khác, cần thêm host đó vào `scope.hosts`; nếu không, các request ngoài scope sẽ không được chủ động khám phá. Không nên dùng `--no-scope` trừ khi bạn hiểu rõ phạm vi được phép kiểm thử.
+
+`budget.max_interactions_per_page` giới hạn số control được xử lý trên mỗi URL/state; `max_consecutive_interaction_failures` dừng sớm một state có DOM lỗi hoặc liên tục thay đổi. Crawler tự ưu tiên đóng modal, không click control phía sau overlay và đọc lại DOM sau mỗi interaction.
 
 Các cờ CLI sẽ ghi đè giá trị tương ứng trong file cấu hình.
 

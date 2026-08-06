@@ -33,6 +33,14 @@ async def test_full_pipeline_offline(tmp_path):
         # Complex controls must be handled by check/select/set_input_files and
         # still produce exactly one real request.
         assert server.request_counts["/api/v1/users/preferences"] == 1
+        # Generic modal handling must dismiss the overlay before continuing,
+        # without activating its commercial CTA, background, or scroll loop.
+        assert server.request_counts["/api/modal/closed"] == 1
+        assert server.request_counts["/api/modal/commercial-action"] == 0
+        assert server.request_counts["/api/modal/background-blocked"] == 0
+        assert server.request_counts["/api/modal/background-after-close"] == 1
+        assert server.request_counts["/api/modal/scrolled-while-open"] == 0
+        assert server.request_counts["/api/hidden/should-not-run"] == 0
 
     export = result["export"]
     endpoints = export["api_endpoints"]
@@ -122,6 +130,10 @@ async def test_full_pipeline_offline(tmp_path):
     # no top-level {slug} garbage
     assert not any(r.startswith("#/{slug}") or r.startswith("/{slug}")
                    for r in route_templates), route_templates
+    # Ordinary article anchors are scroll targets, not SPA states. The initial
+    # cross-document section link is collapsed to /anchor-page and its local
+    # #section-one/#section-two links must not enter the crawl queue.
+    assert not any("section-one" in r or "section-two" in r for r in route_templates)
 
     # --- logout guard: the logout button must NOT have been clicked ----------
     actions = export["actions"]

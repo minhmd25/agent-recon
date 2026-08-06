@@ -25,7 +25,10 @@ _RE_HEX_HASH = re.compile(r"^[0-9a-f]{16,}$", re.I)
 _STATIC_EXT = (
     ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
     ".woff", ".woff2", ".ttf", ".eot", ".otf", ".map", ".mp4", ".webm",
-    ".mp3", ".pdf", ".zip", ".gz",
+    ".mp3", ".pdf", ".zip", ".gz", ".asc", ".pgp", ".gpg", ".pem",
+    ".crt", ".cer", ".der", ".p12", ".pfx", ".apk", ".dmg", ".exe",
+    ".msi", ".deb", ".rpm", ".torrent", ".doc", ".docx", ".xls", ".xlsx",
+    ".ppt", ".pptx",
 )
 
 

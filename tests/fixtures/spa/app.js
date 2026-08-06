@@ -111,6 +111,49 @@ window.addEventListener("DOMContentLoaded", () => {
     window.open("/popup-page", "fixture-popup");
   });
 
+  document.getElementById("open-generic-dialog").addEventListener("click", () => {
+    if (document.getElementById("generic-dialog")) return;
+    const backdrop = document.createElement("div");
+    backdrop.id = "generic-backdrop";
+    backdrop.className = "fixture-backdrop";
+    const dialog = document.createElement("section");
+    dialog.id = "generic-dialog";
+    dialog.className = "fixture-modal";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", "Fixture offer");
+    dialog.innerHTML =
+      '<button id="generic-dialog-close" class="fixture-modal-close" aria-label="Close">×</button>' +
+      '<h2>Optional account offer</h2>' +
+      '<button id="generic-dialog-cta">Get Access</button>';
+    document.body.append(backdrop, dialog);
+    document.getElementById("generic-dialog-close").addEventListener("click", () => {
+      dialog.remove();
+      backdrop.remove();
+      fetch("/api/modal/closed");
+    });
+    document.getElementById("generic-dialog-cta").addEventListener("click", () => {
+      fetch("/api/modal/commercial-action");
+    });
+  });
+
+  document.getElementById("background-after-dialog").addEventListener("click", () => {
+    const endpoint = document.getElementById("generic-dialog")
+      ? "/api/modal/background-blocked"
+      : "/api/modal/background-after-close";
+    fetch(endpoint);
+  });
+
+  document.getElementById("hidden-control").addEventListener("click", () => {
+    fetch("/api/hidden/should-not-run");
+  });
+
+  window.addEventListener("scroll", () => {
+    if (document.getElementById("generic-dialog")) {
+      fetch("/api/modal/scrolled-while-open");
+    }
+  });
+
   document.getElementById("logout-btn").addEventListener("click", () => {
     // If the crawler clicks this, it would "log out" — the logout guard must
     // prevent it. We mark the page so the test can assert it was NOT clicked.
