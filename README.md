@@ -86,6 +86,10 @@ budget:
   max_pages: 50
   max_interactions_per_page: 50
   max_consecutive_interaction_failures: 5
+  max_consecutive_no_discovery_interactions: 5
+  max_interaction_seconds_per_page: 20
+  max_pages_per_url_template: 5
+  max_crawl_seconds: 600
 
 auth:
   enabled: false
@@ -96,7 +100,7 @@ llm:
 
 Nếu ứng dụng gọi API trên host khác, cần thêm host đó vào `scope.hosts`; nếu không, các request ngoài scope sẽ không được chủ động khám phá. Không nên dùng `--no-scope` trừ khi bạn hiểu rõ phạm vi được phép kiểm thử.
 
-`budget.max_interactions_per_page` giới hạn số control được xử lý trên mỗi URL/state; `max_consecutive_interaction_failures` dừng sớm một state có DOM lỗi hoặc liên tục thay đổi. Crawler tự ưu tiên đóng modal, không click control phía sau overlay và đọc lại DOM sau mỗi interaction.
+`budget.max_interactions_per_page` là trần cứng cho số control trên mỗi URL/state. Crawler còn dừng sớm khi click liên tiếp không tạo thêm API/route/form, khi hết ngân sách thời gian của trang hoặc khi một URL family đã đủ số mẫu đại diện. `max_crawl_seconds` giúp thời gian hoàn tất report luôn có giới hạn dự đoán được. Crawler tự ưu tiên đóng modal, không click control phía sau overlay và đọc lại DOM sau mỗi interaction.
 
 Các cờ CLI sẽ ghi đè giá trị tương ứng trong file cấu hình.
 
@@ -211,4 +215,4 @@ ruff check .
 - **LLM tự tắt vì thiếu credential:** đặt `ANTHROPIC_API_KEY` hoặc chạy rõ ràng với `--no-llm`.
 - **Không thấy API ở subdomain khác:** thêm API host vào `scope.hosts`.
 - **Login không thành công:** chạy với `--headful -v`, kiểm tra lại `login_url` và dùng tài khoản test không có MFA nếu luồng tự động chưa hỗ trợ MFA.
-- **Kết quả quá lớn hoặc crawl lâu:** giảm `max_pages`/`max_depth`, đặt `rate_limit_rps` và thử `--stop-after-phase` để xác định phase gây tốn thời gian.
+- **Kết quả quá lớn hoặc crawl lâu:** giảm `max_pages`, `max_pages_per_url_template` hoặc `max_crawl_seconds`; thử `--stop-after-phase` để xác định phase gây tốn thời gian. Tăng `rate_limit_rps` làm nhanh hơn nhưng chỉ nên làm khi bạn có quyền và target chịu được tải.

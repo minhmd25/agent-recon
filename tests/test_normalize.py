@@ -115,6 +115,17 @@ class TestNormalizeUrl:
         roles = normalize_url("https://x.io/admin?tab=roles")
         assert users != roles
 
+    def test_tracking_query_values_do_not_create_distinct_crawl_states(self):
+        first = normalize_url(
+            "https://x.io/pricing?source=nav&from=%2Fmodels&plan=pro",
+            drop_tracking_params=True,
+        )
+        second = normalize_url(
+            "https://x.io/pricing?source=footer&from=%2F&plan=pro",
+            drop_tracking_params=True,
+        )
+        assert first == second == "https://x.io/pricing?plan=pro"
+
     def test_templates_path_segments(self):
         out = normalize_url("https://x.io/api/users/42")
         assert out == "https://x.io/api/users/{id}"

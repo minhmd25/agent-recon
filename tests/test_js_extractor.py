@@ -44,3 +44,18 @@ def test_absolute_urls_and_json_api_paths_are_retained():
     paths = regex_extract_endpoints(source)
     assert "/api/config.json" in paths
     assert "/static/config.json" not in paths
+
+
+def test_generic_bundle_literals_need_request_context():
+    source = """
+      const schemaWords = ['/array', '/Workbook', '/models/some-model'];
+      fetch('/togshop/flags');
+      axios.post('/session/start', payload);
+      const api = '/api/real-candidate';
+    """
+
+    assert regex_extract_endpoints(source) == ["/api/real-candidate"]
+    assert regex_extract_requests(source) == [
+        ("POST", "/session/start"),
+        ("GET", "/togshop/flags"),
+    ]

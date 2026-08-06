@@ -54,5 +54,19 @@ async def test_extract_interactions_scopes_semantic_and_visual_modals():
             assert raw["active_modal"]["selector"] == "#surface"
             assert raw["active_modal"]["semantic"] is False
             assert raw["buttons"][0]["is_modal_close"] is True
+
+            await page.set_content(
+                """
+                <dialog open aria-modal="true">
+                  <h2>Sign in to continue</h2>
+                  <button id="google">Google</button>
+                </dialog>
+                <footer><button id="language">English</button></footer>
+                """
+            )
+            raw = await extract_interactions(page)
+            buttons = {item["selector"]: item for item in raw["buttons"]}
+            assert buttons["#google"]["is_auth_action"] is True
+            assert buttons["#language"]["global_control"] is True
         finally:
             await browser.close()

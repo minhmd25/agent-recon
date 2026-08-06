@@ -17,6 +17,8 @@ click/scroll loop.
 
 from __future__ import annotations
 
+import time
+from collections import deque
 from urllib.parse import urljoin, urlparse
 
 from ..config import ReconConfig
@@ -28,6 +30,7 @@ from ..store.models import ActionLog
 from ..store.normalize import has_repeating_segments, is_static_asset
 from .collectors import drain_init_calls, drain_routes
 from .dom_extract import extract_interactions, parse_forms
+from .url_families import UrlFamilyTracker
 
 log = get_logger("crawl")
 
@@ -59,10 +62,44 @@ class SpaNavigator:
         self._escaped_modals: set[str] = set()
         self._modal_close_attempts: dict[str, int] = {}
         self._abort_crawl = False
+        self._stop_reason = ""
+        self._family_tracker = UrlFamilyTracker(
+            min(
+                self.config.budget.max_distinct_per_segment,
+                max(2, self.config.budget.max_pages_per_url_template + 1),
+            )
+        )
+        self._family_admitted_targets: list[str] = []
+        self._family_failures: dict[tuple, int] = {}
+        self._passive_only_families: set[tuple] = set()
+        self._family_targets_skipped = 0
+        self._interaction_time_budget_hits = 0
+        self._low_yield_page_stops = 0
+        self._crawl_started_monotonic: float | None = None
 
     @property
     def page(self):
         return self.engine.page
+
+    @property
+    def pages_visited(self) -> int:
+        return self._pages_visited
+
+    @property
+    def stop_reason(self) -> str:
+        return self._stop_reason
+
+    @property
+    def family_targets_skipped(self) -> int:
+        return self._family_targets_skipped
+
+    @property
+    def interaction_time_budget_hits(self) -> int:
+        return self._interaction_time_budget_hits
+
+    @property
+    def low_yield_page_stops(self) -> int:
+        return self._low_yield_page_stops
 
     async def crawl(self, base_url: str, seeds: list[str] | None = None) -> None:
         """Entry point: BFS over routes starting from base_url.
@@ -71,19 +108,40 @@ class SpaNavigator:
         depth 0 alongside base_url, so an authenticated area is explored even
         when it isn't linked from the public entry point.
         """
-        # queue of (path, depth); start with the base route + any seeds.
-        queue: list[tuple[str, int]] = [(base_url, 0)]
-        for s in seeds or []:
-            if s and s != base_url:
-                queue.append((s, 0))
+        # Live routes start ahead of passive sitemap hints. One sitemap seed is
+        # interleaved after every successfully explored page, so a 500-entry
+        # sitemap cannot consume the entire page budget before the application's
+        # own navigation graph gets a chance to run.
+        self._crawl_started_monotonic = time.monotonic()
+        all_start_targets = [base_url, *(seeds or [])]
+        self._family_tracker.observe(all_start_targets)
+        self._family_admitted_targets = [base_url]
+        admitted_seeds = self._admit_family_targets(
+            [s for s in (seeds or []) if s and s != base_url]
+        )
+        queue: deque[tuple[str, int]] = deque([(base_url, 0)])
+        seed_queue: deque[str] = deque(
+            admitted_seeds
+        )
         seen_targets: set[str] = set()
 
         while (
-            queue
+            (queue or seed_queue)
             and not self._abort_crawl
             and self._pages_visited < self.config.budget.max_pages
         ):
-            target, depth = queue.pop(0)
+            crawl_seconds = self.config.budget.max_crawl_seconds
+            if (
+                crawl_seconds > 0
+                and self._crawl_started_monotonic is not None
+                and time.monotonic() - self._crawl_started_monotonic >= crawl_seconds
+            ):
+                self._stop_reason = f"crawl time budget exhausted ({crawl_seconds:g}s)"
+                log.warning(self._stop_reason)
+                break
+            if not queue:
+                queue.append((seed_queue.popleft(), 0))
+            target, depth = queue.popleft()
             if depth > self.config.budget.max_depth:
                 continue
             target_key = self.store.crawl_key(target)
@@ -105,6 +163,7 @@ class SpaNavigator:
             await self.rate.acquire()
             log.info("→ visit %s  (depth %d, %d/%d pages)", target, depth,
                      self._pages_visited + 1, self.config.budget.max_pages)
+            request_marker = self._collector_mark()
             try:
                 await self._visit_base(target)
             except Exception as exc:
@@ -137,13 +196,32 @@ class SpaNavigator:
 
             # the actual settled URL is our base state for restore comparisons
             base_state = self.page.url
+            await self._record_route_triggers(base_state, request_marker)
+
+            blocking_reason = self._blocking_stop_reason()
+            if blocking_reason:
+                self._abort_for_policy(base_state, blocking_reason)
+                break
 
             # harvest forms + clickables at this route
             new_routes = await self._explore_current(base_state, depth)
+            candidate_targets: list[str] = []
             for r in new_routes:
                 full = self._to_navigable(r, base_state)
                 if full and self.store.crawl_key(full) not in seen_targets:
-                    queue.append((full, depth + 1))
+                    candidate_targets.append(full)
+            for full in self._admit_family_targets(
+                list(dict.fromkeys(candidate_targets))
+            ):
+                queue.append((full, depth + 1))
+            if seed_queue:
+                queue.append((seed_queue.popleft(), 0))
+
+        if not self._stop_reason:
+            if self._pages_visited >= self.config.budget.max_pages:
+                self._stop_reason = "page budget exhausted"
+            else:
+                self._stop_reason = "converged"
 
     async def _visit_base(self, url: str) -> None:
         """Navigate to a route, handling the three SPA cases correctly.
@@ -200,8 +278,12 @@ class SpaNavigator:
             await self._reveal_lazy_content()
             raw = await extract_interactions(self.page)
         discovered: list[str] = []
+        family = self._family_tracker.shape(base_state)
+        passive_only = family in self._passive_only_families
 
         failure_count = 0
+        no_discovery_count = 0
+        page_started_monotonic = time.monotonic()
         max_interactions = max(0, self.config.budget.max_interactions_per_page)
         max_failures = max(
             1, self.config.budget.max_consecutive_interaction_failures
@@ -211,6 +293,18 @@ class SpaNavigator:
         # after a modal, route transition, re-render, or failed click we never
         # continue walking stale ElementHandles from an earlier UI state.
         for _ in range(max_interactions):
+            page_seconds = self.config.budget.max_interaction_seconds_per_page
+            if (
+                page_seconds > 0
+                and time.monotonic() - page_started_monotonic >= page_seconds
+            ):
+                self._interaction_time_budget_hits += 1
+                log.debug(
+                    "interaction time budget exhausted on %s (%gs)",
+                    base_state,
+                    page_seconds,
+                )
+                break
             if not await self._ensure_page():
                 self._abort_closed_browser(base_state)
                 break
@@ -224,7 +318,10 @@ class SpaNavigator:
             discovered.extend(await drain_routes(self.page, self.store))
 
             for candidate in raw.get("api_endpoints", []):
-                full = urljoin(self.page.url, str(candidate))
+                candidate_text = str(candidate)
+                if "..." in candidate_text or "…" in candidate_text:
+                    continue
+                full = urljoin(self.page.url, candidate_text)
                 if self.engine.scope.in_scope(full) and self.engine.scope.allowed_by_robots(full):
                     self.store.add_api("GET", full, source="dom_attr")
 
@@ -239,6 +336,10 @@ class SpaNavigator:
             forms = parse_forms(raw, action_base=self.page.url)
             for form in forms:
                 self.store.add_form(form)
+
+            if passive_only:
+                log.debug("passive-only exploration for unstable URL family: %s", base_state)
+                break
 
             active_modal = raw.get("active_modal")
             candidate = self._next_button(raw, base_state) if active_modal else None
@@ -269,10 +370,13 @@ class SpaNavigator:
                 form_pair = None
                 form_interaction_key = ""
                 for form_raw, form in zip(raw_forms, forms, strict=False):
-                    key = (
-                        f"{self.store.crawl_key(base_state)}::form::"
-                        f"{form.ui_selector}::{form.key()}"
-                    )
+                    if self._is_global_selector(form.ui_selector):
+                        key = f"global::form::{form.ui_selector}::{form.key()}"
+                    else:
+                        key = (
+                            f"{self.store.crawl_key(base_state)}::form::"
+                            f"{form.ui_selector}::{form.key()}"
+                        )
                     if (
                         form_raw.get("visible", True)
                         and form_raw.get("enabled", True)
@@ -284,7 +388,9 @@ class SpaNavigator:
                 if form_pair is not None:
                     _, form = form_pair
                     self._handled_forms.add(form_interaction_key)
+                    request_marker = self._collector_mark()
                     await self.on_form(self.store.add_form(form), base_state)
+                    await self._record_route_triggers(base_state, request_marker)
                     if not await self._at_base(base_state):
                         await self._restore(base_state)
                     raw = await extract_interactions(self.page)
@@ -303,9 +409,18 @@ class SpaNavigator:
                     self._modal_close_attempts[signature] = (
                         self._modal_close_attempts.get(signature, 0) + 1
                     )
-                skip, reason = should_skip_interaction(
-                    text, self.config.safety.safe_mode
-                )
+                if self.config.safety.safe_mode and (
+                    btn.get("is_auth_action")
+                    or (
+                        self._is_auth_page(base_state)
+                        and not btn.get("is_modal_close")
+                    )
+                ):
+                    skip, reason = True, "authentication"
+                else:
+                    skip, reason = should_skip_interaction(
+                        text, self.config.safety.safe_mode
+                    )
                 if skip:
                     self.store.log_action(
                         ActionLog(
@@ -319,6 +434,8 @@ class SpaNavigator:
                     raw = await extract_interactions(self.page)
                     continue
 
+                request_marker = self._collector_mark()
+                discovery_before = self.store.discovery_signal_count
                 outcome = await self._safe_click(selector, text)
                 if outcome == _CLICK_TARGET_CLOSED:
                     if not await self._ensure_page():
@@ -332,10 +449,37 @@ class SpaNavigator:
                     failure_count = 0
                     await drain_init_calls(self.page, self.store, self.engine.scope)
                     discovered.extend(await drain_routes(self.page, self.store))
+                    await self._record_route_triggers(base_state, request_marker)
                     if not await self._at_base(base_state):
                         await self._restore(base_state)
 
+                    if self.store.discovery_signal_count > discovery_before:
+                        no_discovery_count = 0
+                    else:
+                        no_discovery_count += 1
+                        no_discovery_limit = max(
+                            0,
+                            self.config.budget.max_consecutive_no_discovery_interactions,
+                        )
+                        if no_discovery_limit and no_discovery_count >= no_discovery_limit:
+                            self._low_yield_page_stops += 1
+                            log.debug(
+                                "stop low-yield interactions on %s after %d dry clicks",
+                                base_state,
+                                no_discovery_count,
+                            )
+                            break
+
                 if failure_count >= max_failures:
+                    failed_family = self._family_tracker.shape(base_state)
+                    self._family_failures[failed_family] = (
+                        self._family_failures.get(failed_family, 0) + 1
+                    )
+                    family_failure_limit = max(
+                        1, self.config.budget.max_failed_pages_per_template
+                    )
+                    if self._family_failures[failed_family] >= family_failure_limit:
+                        self._passive_only_families.add(failed_family)
                     log.warning(
                         "stop interactions on %s after %d consecutive failures",
                         base_state,
@@ -349,6 +493,118 @@ class SpaNavigator:
                 break
 
         return discovered
+
+    @staticmethod
+    def _is_global_selector(selector: str) -> bool:
+        value = (selector or "").lower()
+        return any(token in value for token in ("header", "nav", "footer"))
+
+    def _collector_mark(self) -> int:
+        collector = getattr(self.engine, "collector", None)
+        mark = getattr(collector, "mark", None)
+        return int(mark()) if callable(mark) else 0
+
+    async def _record_route_triggers(self, route: str, marker: int) -> None:
+        collector = getattr(self.engine, "collector", None)
+        keys_since = getattr(collector, "keys_since", None)
+        if not callable(keys_since):
+            return
+        triggers = keys_since(marker)
+        endpoint_by_key = {endpoint.key(): endpoint for endpoint in self.store.api_endpoints}
+        triggers = [
+            key
+            for key in triggers
+            if (
+                (endpoint := endpoint_by_key.get(key)) is not None
+                and endpoint.resource_type != "document"
+                and "_rsc" not in endpoint.param_names
+                and not any(is_static_asset(value) for value in endpoint.raw_examples)
+            )
+        ]
+        if triggers:
+            parsed = urlparse(route)
+            route_path = parsed.path or "/"
+            if parsed.query:
+                route_path += "?" + parsed.query
+            if parsed.fragment:
+                fragment = parsed.fragment
+                router_hash = fragment.startswith(("/", "!"))
+                target_exists = False
+                if not router_hash:
+                    try:
+                        target_exists = bool(
+                            await self.page.evaluate(
+                                "(id) => Boolean(document.getElementById(id) || "
+                                "document.getElementsByName(id).length)",
+                                fragment,
+                            )
+                        )
+                    except Exception:
+                        pass
+                if router_hash or not target_exists:
+                    route_path += "#" + fragment
+            self.store.add_route(route_path, discovered_via="visit", triggers=triggers)
+
+    def _admit_family_targets(self, targets: list[str]) -> list[str]:
+        """Apply a representative-page quota, including previously seen URLs.
+
+        Family learning is incremental. Once a path position becomes variable,
+        recompute every earlier admission with the new shape so URLs queued
+        before the threshold do not escape the quota under stale literal keys.
+        """
+        if not targets:
+            return []
+        self._family_tracker.observe(targets)
+        limit = max(1, self.config.budget.max_pages_per_url_template)
+        admitted: list[str] = []
+        for target in targets:
+            family = self._family_tracker.shape(target)
+            count = sum(
+                self._family_tracker.shape(previous) == family
+                for previous in self._family_admitted_targets
+            )
+            if count >= limit:
+                self._family_targets_skipped += 1
+                log.debug("skip URL-family sibling: %s", target)
+                continue
+            self._family_admitted_targets.append(target)
+            admitted.append(target)
+        return admitted
+
+    @staticmethod
+    def _is_auth_page(url: str) -> bool:
+        path = urlparse(url).path.lower().rstrip("/")
+        return any(
+            path == suffix or path.endswith(suffix)
+            for suffix in (
+                "/login", "/signin", "/sign-in", "/signup", "/sign-up",
+                "/register", "/auth",
+            )
+        )
+
+    def _blocking_stop_reason(self) -> str:
+        collector = getattr(self.engine, "collector", None)
+        if collector is None:
+            return ""
+        if (
+            self.config.budget.stop_on_challenge
+            and getattr(collector, "challenge_detected", False)
+        ):
+            url = getattr(collector, "challenge_url", None) or "unknown challenge"
+            return f"anti-automation challenge detected: {url}"
+        threshold = max(0, self.config.budget.max_consecutive_blocked_pages)
+        streak = int(getattr(collector, "consecutive_blocked_documents", 0) or 0)
+        if threshold and streak >= threshold:
+            return f"{streak} consecutive blocked page responses"
+        return ""
+
+    def _abort_for_policy(self, target: str, reason: str) -> None:
+        self._abort_crawl = True
+        self._stop_reason = reason
+        log.warning("crawl stopped at %s: %s", target, reason)
+        self.store.log_action(
+            ActionLog(kind="navigate", target=target, performed=False, reason=reason)
+        )
 
     def _next_button(
         self,
@@ -465,6 +721,7 @@ class SpaNavigator:
             return
         self._abort_crawl = True
         reason = "browser/page closed; crawl stopped"
+        self._stop_reason = reason
         log.warning("%s at %s", reason, target)
         self.store.log_action(
             ActionLog(

@@ -20,7 +20,7 @@ scope:
 
 safety:
   safe_mode: true         # true => destructive deny-list + idempotent-only forms
-  # rate_limit_rps: null    # e.g. 5 to throttle; null = no throttle
+  # rate_limit_rps: 2       # safe_mode defaults to 2; set explicitly to override
   submit_mutating_forms: false  # safe example; aggressive mode may set true
   require_auth: false
 
@@ -29,6 +29,15 @@ budget:                     # convergence limits (NOT safety) — keep these
   max_depth: 6
   max_interactions_per_page: 50
   max_consecutive_interaction_failures: 5
+  max_consecutive_no_discovery_interactions: 5
+  max_interaction_seconds_per_page: 20
+  max_sitemap_urls: 60
+  max_sitemap_urls_per_template: 2
+  max_pages_per_url_template: 5
+  max_failed_pages_per_template: 2
+  max_consecutive_blocked_pages: 10
+  stop_on_challenge: true
+  max_crawl_seconds: 600
   max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
   max_llm_calls: 200
   max_llm_tokens: 500000

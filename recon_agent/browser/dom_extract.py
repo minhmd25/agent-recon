@@ -314,18 +314,37 @@ DOM_EXTRACT_JS = r"""
   const buttons = Array.prototype.map.call(buttonEls, (b) => {
     const tag = b.tagName.toLowerCase();
     const declaredType = (b.getAttribute("type") || "").toLowerCase();
+    const buttonText = (b.textContent || b.value || "").trim().slice(0, 200);
     const submitsForm = Boolean(b.closest("form") || b.getAttribute("form")) && (
       (tag === "button" && (!declaredType || declaredType === "submit")) ||
       (tag === "input" && (declaredType === "submit" || declaredType === "image"))
     );
+    // Auth SDK buttons are often plain buttons inside a dialog, not forms. A
+    // safe crawl must not start an OAuth flow just because the label is only
+    // "Google" or "GitHub". Preserve a structural hint for the Python guard.
+    const authSurface = b.closest("form, dialog, [role='dialog'], [aria-modal='true']");
+    const authContext = authSurface
+      ? (authSurface.innerText || authSurface.textContent || "").toLowerCase().slice(0, 1000)
+      : "";
+    const authLabel = [
+      buttonText,
+      b.getAttribute("aria-label") || "",
+      b.getAttribute("title") || "",
+    ].join(" ").toLowerCase();
+    const isAuthAction = Boolean(
+      authSurface &&
+      /(sign[ -]?in|log[ -]?in|login|oauth|authenticate|continue with)/i.test(authContext) &&
+      /(google|github|microsoft|apple|facebook|sign[ -]?in|log[ -]?in|continue)/i.test(authLabel)
+    );
     return {
-      text: (b.textContent || b.value || "").trim().slice(0, 200),
+      text: buttonText,
       type: (declaredType || tag).toLowerCase(),
       onclick: b.getAttribute("onclick") || "",
       selector: generateSelector(b),
       aria: b.getAttribute("aria-label") || "",
       submits_form: submitsForm,
-      global_control: Boolean(b.closest("nav, header")),
+      global_control: Boolean(b.closest("nav, header, footer")),
+      is_auth_action: isAuthAction,
       visible: isVisible(b),
       enabled: isEnabled(b),
       in_active_modal: inActiveModal(b),

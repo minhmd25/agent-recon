@@ -162,9 +162,13 @@ def main(argv: list[str] | None = None) -> int:
     if config.auth.enabled:
         print(f"[recon-agent] auth: "
               f"{'logged in as ' + str(meta.get('auth_user')) if meta.get('authenticated') else 'NOT authenticated'}")
-    print(f"[recon-agent] done: {stats['api_count']} api endpoints, "
-          f"{stats['route_count']} routes, {stats['form_count']} forms, "
-          f"{stats['action_count']} actions")
+    print(
+        f"[recon-agent] done: {stats['api_count']} observed/declared APIs, "
+        f"{stats.get('candidate_count', 0)} inferred candidates, "
+        f"{stats.get('document_count', 0) + stats.get('navigation_count', 0)} pages/navigation, "
+        f"{stats['route_count']} routes, {stats['form_count']} forms, "
+        f"{stats['action_count']} actions"
+    )
     print(f"[recon-agent] reports: {result['json_path']}  {result['md_path']}")
     print(f"[recon-agent] llm: {meta['llm_calls']} calls, {meta['llm_tokens']} tokens")
     return 0

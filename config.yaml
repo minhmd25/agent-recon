@@ -1,0 +1,63 @@
+# Example config for recon-agent.
+# Run: python -m recon_agent --config config.example.yaml
+#
+# Experimental mode: full-feature by default. Everything below is OPTIONAL — the
+# only required field is target_url. Uncomment to tighten behavior.
+
+target_url: "https://artificialanalysis.ai"
+
+headless: false             # set false to watch the browser
+# nav_timeout_ms: 15000
+# networkidle_ms: 2000      # quiet window before a route is "settled"
+# output_dir: "./recon_output"
+# output_per_run: true      # write each run into a timestamped subfolder (set false to overwrite in output_dir)
+# stop_after_phase: null    # 0=boot 1=passive 2=crawl 3=agent (for debugging)
+
+scope:
+  # hosts: []               # empty => derived from target_url's host
+  enabled: true             # host scoping ON (stops crawl leaking to 3rd parties)
+  respect_robots: false     # experimental: ignore robots by default
+
+safety:
+  safe_mode: true         # true => destructive deny-list + idempotent-only forms
+  # rate_limit_rps: null    # e.g. 5 to throttle; null = no throttle
+  submit_mutating_forms: false  # safe example; aggressive mode may set true
+  require_auth: false
+
+budget:                     # convergence limits (NOT safety) — keep these
+  max_pages: 500
+  max_depth: 6
+  max_interactions_per_page: 50
+  max_consecutive_interaction_failures: 5
+  max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
+  max_llm_calls: 200
+  max_llm_tokens: 500000
+
+# Authenticated recon (optional): log in with a credential before crawling so
+# the tool sees pages/endpoints only available to a logged-in user.
+auth:
+  enabled: false
+  username: null            # use a local untracked config for real credentials
+  password: null
+  # login_url: null         # null => use target_url (the page with the form)
+  # Field names are auto-detected from the login form; override if detection
+  # fails for an unusual form:
+  # username_field: "username"
+  # password_field: "password"
+
+llm:
+  enabled: false             # false => deterministic crawl only (0 token)
+  provider: "anthropic"     # any Anthropic-compatible endpoint (incl. relays)
+  model: "claude-opus-4-8"  # for a relay, use the model id exposed by that relay
+  # Custom endpoint (relay). The model talks to this URL. Leave null to use the
+  # official Anthropic API, or set base_url here. base_url_env is the NAME of an
+  # env var to read the URL from (NOT the URL itself).
+  base_url: null
+  base_url_env: "ANTHROPIC_BASE_URL"
+  # Auth: "auto" reads x-api-key from api_key_env, else a bearer token from
+  # auth_token_env. Most relays want "bearer".
+  auth_style: "auto"        # auto | x-api-key | bearer
+  api_key_env: "ANTHROPIC_API_KEY"
+  auth_token_env: "ANTHROPIC_AUTH_TOKEN"
+  max_tokens_per_call: 1024
+  form_field_threshold: 3   # forms with more fields than this -> LLM fill

@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 
+_MAX_MD_ROWS_PER_GROUP = 200
+
 
 def export_json(store_export: dict, meta: dict, path: str) -> None:
     """Write the lossless JSON report to ``path``.
@@ -96,57 +98,81 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
         f"{_md_escape(meta.get('llm_calls', 0))} calls, "
         f"{_md_escape(meta.get('llm_tokens', 0))} tokens"
     )
+    lines.append(f"- **Duration:** {_md_escape(meta.get('duration_seconds'))} seconds")
+    lines.append(
+        "- **Crawl:** "
+        f"{_md_escape(meta.get('pages_visited', 0))}/"
+        f"{_md_escape(meta.get('max_pages', 0))} pages; "
+        f"{_md_escape(meta.get('crawl_stop_reason'))}; "
+        f"{_md_escape(meta.get('family_targets_skipped', 0))} family siblings skipped; "
+        f"{_md_escape(meta.get('interaction_time_budget_hits', 0))} pages hit the "
+        "interaction-time cap; "
+        f"{_md_escape(meta.get('low_yield_page_stops', 0))} pages converged on low yield"
+    )
+    lines.append(f"- **Rate limit:** {_md_escape(meta.get('rate_limit_rps'))} actions/s")
 
     # A short counts summary straight from the store's own stats (if present).
     stats = store_export.get("stats", {})
     if stats:
         lines.append(
             "- **Discovered:** "
-            f"{_md_escape(stats.get('api_count', 0))} API endpoints, "
+            f"{_md_escape(stats.get('api_count', 0))} observed/declared APIs, "
+            f"{_md_escape(stats.get('candidate_count', 0))} inferred candidates, "
+            f"{_md_escape(stats.get('document_count', 0))} documents, "
+            f"{_md_escape(stats.get('navigation_count', 0))} navigation payloads, "
+            f"{_md_escape(stats.get('static_asset_count', 0))} static assets, "
             f"{_md_escape(stats.get('route_count', 0))} routes, "
             f"{_md_escape(stats.get('form_count', 0))} forms, "
             f"{_md_escape(stats.get('action_count', 0))} actions"
         )
     lines.append("")
 
-    # ---- API endpoints, grouped by category ---------------------------------
-    lines.append("## API Endpoints")
+    # ---- Surface endpoints, separated by evidence/kind ---------------------
+    lines.append("## Endpoint Inventory")
     lines.append("")
     api_endpoints = store_export.get("api_endpoints", [])
+    api_headers = [
+        "Method", "Template", "Status Codes", "Source", "Category", "Params", "Operations"
+    ]
 
-    # Group by category; None (not yet classified) -> "uncategorized".
-    grouped: dict[str, list[dict]] = defaultdict(list)
-    for ep in api_endpoints:
-        category = ep.get("category") or "uncategorized"
-        grouped[category].append(ep)
+    def endpoint_rows(endpoints: list[dict]) -> list[list[str]]:
+        return [
+            [
+                _md_escape(ep.get("method")),
+                _md_escape(ep.get("url_template")),
+                _fmt_list(ep.get("status_codes")),
+                _fmt_list(ep.get("sources") or [ep.get("source")]),
+                _md_escape(ep.get("category")),
+                _fmt_list(ep.get("param_names")),
+                _fmt_list(ep.get("operation_names")),
+            ]
+            for ep in endpoints[:_MAX_MD_ROWS_PER_GROUP]
+        ]
+
+    kind_titles = {
+        "api": "Observed or Declared APIs",
+        "candidate": "Inferred Candidates (Unverified)",
+        "document": "Documents / Page Loads",
+        "navigation": "Navigation Payloads",
+        "static_asset": "Static Assets",
+    }
+    by_kind: dict[str, list[dict]] = defaultdict(list)
+    for endpoint in api_endpoints:
+        by_kind[endpoint.get("kind") or "candidate"].append(endpoint)
 
     if not api_endpoints:
         lines.extend(["_none_", ""])
-    else:
-        api_headers = [
-            "Method", "Template", "Status Codes", "Source", "Params", "Operations"
-        ]
-        # Stable, readable order: alphabetical, but keep "uncategorized" last.
-        def _category_sort_key(name: str) -> tuple[int, str]:
-            return (1 if name == "uncategorized" else 0, name)
-
-        for category in sorted(grouped, key=_category_sort_key):
-            eps = grouped[category]
-            lines.append(f"### {_md_escape(category)} ({len(eps)})")
+    for kind in ("api", "candidate", "document", "navigation", "static_asset"):
+        endpoints = by_kind.get(kind, [])
+        lines.append(f"### {kind_titles[kind]} ({len(endpoints)})")
+        lines.append("")
+        lines.extend(_md_table(api_headers, endpoint_rows(endpoints)))
+        if len(endpoints) > _MAX_MD_ROWS_PER_GROUP:
+            lines.append(
+                f"_Showing first {_MAX_MD_ROWS_PER_GROUP}; "
+                f"{len(endpoints) - _MAX_MD_ROWS_PER_GROUP} more are in report.json._"
+            )
             lines.append("")
-            rows = []
-            for ep in eps:
-                rows.append(
-                    [
-                        _md_escape(ep.get("method")),
-                        _md_escape(ep.get("url_template")),
-                        _fmt_list(ep.get("status_codes")),
-                        _fmt_list(ep.get("sources") or [ep.get("source")]),
-                        _fmt_list(ep.get("param_names")),
-                        _fmt_list(ep.get("operation_names")),
-                    ]
-                )
-            lines.extend(_md_table(api_headers, rows))
 
     # ---- UI routes ----------------------------------------------------------
     lines.append("## Routes")

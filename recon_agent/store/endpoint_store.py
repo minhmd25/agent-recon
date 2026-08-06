@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 from ..logsetup import get_logger
 from .models import ActionLog, ApiEndpoint, FormSpec, UiRoute
-from .normalize import normalize_url, template_path
+from .normalize import is_static_asset, normalize_url, template_path
 
 log = get_logger("net")
 
@@ -96,6 +96,7 @@ class EndpointStore:
             url,
             spa_hash_routing=self.spa_hash_routing,
             drop_query_values=False,
+            drop_tracking_params=True,
             sibling_counts=self._sibling_counts_for(path),
             max_distinct=self.max_distinct,
         )
@@ -160,8 +161,16 @@ class EndpointStore:
             return weak
 
         self._api[ep.key()] = ep
-        # Stream each genuinely-new endpoint so the operator sees discovery live.
-        log.info("+ %-4s %s  [%s]", ep.method, ep.url_template, source)
+        # Stream actionable discoveries; navigation payloads and assets remain
+        # available at debug level without drowning normal operator logs.
+        writer = (
+            log.debug
+            if resource_type == "document"
+            or "_rsc" in ep.param_names
+            or is_static_asset(url)
+            else log.info
+        )
+        writer("+ %-4s %s  [%s]", ep.method, ep.url_template, source)
         return ep
 
     def attach_status(self, method: str, url: str, status: int) -> None:
@@ -173,6 +182,26 @@ class EndpointStore:
                 return
 
     # ---- UI routes -----------------------------------------------------------
+
+    @staticmethod
+    def _endpoint_kind(ep: ApiEndpoint) -> str:
+        """Classify an endpoint for honest reporting without losing raw data.
+
+        The store intentionally retains every observation, but a browser
+        document, a Next.js RSC navigation payload, and an API request are not
+        equally useful. ``kind`` lets reports and CI use the right denominator
+        while keeping the backwards-compatible flat endpoint list.
+        """
+        examples = ep.raw_examples or [ep.url_template]
+        if any(is_static_asset(value) for value in examples):
+            return "static_asset"
+        if ep.resource_type == "document":
+            return "document"
+        if "_rsc" in ep.param_names:
+            return "navigation"
+        if "network" in ep.sources or "api_spec" in ep.sources:
+            return "api"
+        return "candidate"
 
     def _route_template(self, raw_path: str) -> str:
         """Template a route string, handling hash routing.
@@ -203,11 +232,25 @@ class EndpointStore:
             max_distinct=self.max_distinct,
         )
 
-    def add_route(self, path: str, *, discovered_via: str = "link") -> UiRoute:
+    def add_route(
+        self,
+        path: str,
+        *,
+        discovered_via: str = "link",
+        triggers: list[str] | tuple[str, ...] = (),
+    ) -> UiRoute:
         tmpl = self._route_template(path)
-        route = UiRoute(path=path, template=tmpl, discovered_via=discovered_via)
+        route = UiRoute(
+            path=path,
+            template=tmpl,
+            discovered_via=discovered_via,
+            triggers=list(dict.fromkeys(triggers)),
+        )
         existing = self._routes.get(route.key())
         if existing:
+            for trigger in route.triggers:
+                if trigger not in existing.triggers:
+                    existing.triggers.append(trigger)
             return existing
         self._routes[route.key()] = route
         log.info("route %s  (via %s)", tmpl, discovered_via)
@@ -221,11 +264,22 @@ class EndpointStore:
 
     # ---- Forms ---------------------------------------------------------------
 
+    @staticmethod
+    def _form_store_key(form: FormSpec) -> str:
+        """Dedup forms rendered in shared site chrome across page routes."""
+        selector = (form.ui_selector or "").lower()
+        global_form = any(token in selector for token in ("header", "nav", "footer"))
+        if not global_form:
+            return form.key()
+        names = ",".join(sorted(f.get("name", "") for f in form.fields))
+        return f"global {form.method.lower()} {form.ui_selector} [{names}]"
+
     def add_form(self, form: FormSpec) -> FormSpec:
-        existing = self._forms.get(form.key())
+        key = self._form_store_key(form)
+        existing = self._forms.get(key)
         if existing:
             return existing
-        self._forms[form.key()] = form
+        self._forms[key] = form
         return form
 
     # ---- Audit ---------------------------------------------------------------
@@ -247,6 +301,15 @@ class EndpointStore:
     def forms(self) -> list[FormSpec]:
         return list(self._forms.values())
 
+    @property
+    def discovery_signal_count(self) -> int:
+        """Count high-value discoveries used to stop low-yield UI clicking."""
+        actionable = sum(
+            self._endpoint_kind(endpoint) in {"api", "candidate"}
+            for endpoint in self._api.values()
+        )
+        return actionable + len(self._routes) + len(self._forms)
+
     def export(self) -> dict:
         """Plain-dict snapshot for the reporter (sets -> sorted lists)."""
         def api_to_dict(ep: ApiEndpoint) -> dict:
@@ -255,15 +318,53 @@ class EndpointStore:
             d["operation_names"] = sorted(ep.operation_names)
             d["sources"] = sorted(ep.sources)
             d["param_names"] = list(ep.param_names)
+            d["kind"] = self._endpoint_kind(ep)
             return d
 
+        endpoints = [api_to_dict(e) for e in self._api.values()]
+        kind_counts = defaultdict(int)
+        for endpoint in endpoints:
+            kind_counts[endpoint["kind"]] += 1
+
         return {
-            "api_endpoints": [api_to_dict(e) for e in self._api.values()],
+            "api_endpoints": endpoints,
             "routes": [asdict(r) for r in self._routes.values()],
             "forms": [asdict(f) for f in self._forms.values()],
             "actions": [asdict(a) for a in self.actions],
             "stats": {
-                "api_count": len(self._api),
+                # ``api_count`` is now the actionable API inventory rather than
+                # every URL the browser happened to touch. ``surface_count``
+                # preserves the old raw total for consumers that need it.
+                "api_count": kind_counts["api"],
+                "candidate_count": kind_counts["candidate"],
+                "document_count": kind_counts["document"],
+                "navigation_count": kind_counts["navigation"],
+                "static_asset_count": kind_counts["static_asset"],
+                "surface_count": len(self._api),
+                "successful_count": sum(
+                    endpoint["kind"] == "api"
+                    and any(200 <= status < 300 for status in endpoint["status_codes"])
+                    for endpoint in endpoints
+                ),
+                "blocked_count": sum(
+                    endpoint["kind"] == "api"
+                    and any(
+                        status in {401, 403, 429, 503, 708}
+                        for status in endpoint["status_codes"]
+                    )
+                    for endpoint in endpoints
+                ),
+                "successful_surface_count": sum(
+                    any(200 <= status < 300 for status in endpoint["status_codes"])
+                    for endpoint in endpoints
+                ),
+                "blocked_surface_count": sum(
+                    any(
+                        status in {401, 403, 429, 503, 708}
+                        for status in endpoint["status_codes"]
+                    )
+                    for endpoint in endpoints
+                ),
                 "route_count": len(self._routes),
                 "form_count": len(self._forms),
                 "action_count": len(self.actions),

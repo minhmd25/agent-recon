@@ -14,7 +14,9 @@ only ever touched in Phase 3 (and on-demand form fills during Phase 2 via the ho
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 from datetime import datetime, timezone
 from hashlib import sha256
 from urllib.parse import urljoin, urlsplit
@@ -39,6 +41,7 @@ from .browser.doc_extract import (
 )
 from .browser.engine import PlaywrightEngine
 from .browser.spa_nav import SpaNavigator
+from .browser.url_families import sample_url_families
 from .config import ReconConfig
 from .logsetup import get_logger
 from .report.exporter import write_reports
@@ -71,6 +74,16 @@ _MAX_LLM_JS_CHARS = 8_000
 _MAX_SITEMAP_FILES = 20
 _MAX_SITEMAP_URLS = 500
 
+def _sample_sitemap_seeds(
+    urls: list[str], *, total_limit: int, per_template: int, threshold: int
+) -> list[str]:
+    return sample_url_families(
+        urls,
+        total_limit=total_limit,
+        per_family=per_template,
+        threshold=threshold,
+    )
+
 
 class ReconOrchestrator:
     def __init__(self, config: ReconConfig):
@@ -79,7 +92,7 @@ class ReconOrchestrator:
             max_distinct_per_segment=self.config.budget.max_distinct_per_segment
         )
         self.scope = ScopeGuard(self.config.scope)
-        self.rate = RateLimiter(self.config.safety.rate_limit_rps)
+        self.rate = RateLimiter(self.config.effective_rate_limit_rps)
         self.llm = LLMClient(self.config.llm, self.config.budget)
         self.engine = PlaywrightEngine(self.config, self.store, self.scope)
         self.authenticated = False
@@ -90,8 +103,17 @@ class ReconOrchestrator:
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
         self._post_login_url: str | None = None
+        self._pages_visited = 0
+        self._family_targets_skipped = 0
+        self._interaction_time_budget_hits = 0
+        self._low_yield_page_stops = 0
+        self._crawl_stop_reason = "not started"
+        self._run_started_at: datetime | None = None
+        self._run_started_monotonic: float | None = None
 
     async def run(self) -> dict:
+        self._run_started_at = datetime.now(timezone.utc)
+        self._run_started_monotonic = time.monotonic()
         log.info("recon start: target=%s mode=%s", self.config.target_url,
                  "safe" if self.config.safety.safe_mode else "aggressive")
         try:
@@ -108,6 +130,13 @@ class ReconOrchestrator:
                 return await self._finish()
 
             await self._phase3_agent()
+            return await self._finish()
+        except asyncio.CancelledError:
+            # SIGINT cancels the asyncio main task. Preserve the useful partial
+            # inventory and make interruption a normal, auditable stop instead
+            # of discarding a long-running scan with a traceback.
+            self._crawl_stop_reason = "interrupted by operator; partial report"
+            log.warning("recon interrupted; writing partial report")
             return await self._finish()
         except BaseException:
             # A failed phase must not strand Chromium/context processes. _finish()
@@ -346,16 +375,34 @@ class ReconOrchestrator:
         navigator = SpaNavigator(
             self.engine, self.store, self.config, self.rate, on_form=self._handle_form
         )
-        seeds = list(self._discovered_seeds)
+        seeds = _sample_sitemap_seeds(
+            self._discovered_seeds,
+            total_limit=self.config.budget.max_sitemap_urls,
+            per_template=self.config.budget.max_sitemap_urls_per_template,
+            threshold=self.config.budget.max_distinct_per_segment,
+        )
         if self._post_login_url:
             seeds.insert(0, self._post_login_url)
         seeds = list(dict.fromkeys(seeds)) or None
         if self._post_login_url:
             log.info("phase 2: seeding crawl with post-login page %s", self._post_login_url)
         if self._discovered_seeds:
-            log.info("phase 2: seeding crawl with %d sitemap URL(s)",
-                     len(self._discovered_seeds))
-        await navigator.crawl(self.config.target_url, seeds=seeds)
+            selected_seed_count = len(seeds or []) - (1 if self._post_login_url else 0)
+            log.info(
+                "phase 2: selected %d/%d sitemap URL(s) across URL families",
+                max(0, selected_seed_count),
+                len(self._discovered_seeds),
+            )
+        try:
+            await navigator.crawl(self.config.target_url, seeds=seeds)
+        finally:
+            # Also preserve live progress when SIGINT cancels the crawl.
+            self._pages_visited = navigator.pages_visited
+            self._family_targets_skipped = navigator.family_targets_skipped
+            self._interaction_time_budget_hits = navigator.interaction_time_budget_hits
+            self._low_yield_page_stops = navigator.low_yield_page_stops
+            if navigator.stop_reason:
+                self._crawl_stop_reason = navigator.stop_reason
         # A second pass picks up lazy chunks observed while routes/buttons/forms
         # were exercised. Already-scanned scripts are skipped, so this stays cheap.
         await self._scan_js_bundles()
@@ -580,6 +627,11 @@ class ReconOrchestrator:
         }
 
     def _build_meta(self) -> dict:
+        duration = (
+            round(time.monotonic() - self._run_started_monotonic, 3)
+            if self._run_started_monotonic is not None
+            else None
+        )
         return {
             "target": self.config.target_url,
             "scope_hosts": self.config.scope.hosts,
@@ -587,6 +639,19 @@ class ReconOrchestrator:
             "authenticated": self.authenticated,
             "auth_user": self.config.auth.username if self.authenticated else None,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "started_at": (
+                self._run_started_at.isoformat(timespec="seconds")
+                if self._run_started_at is not None
+                else None
+            ),
+            "duration_seconds": duration,
+            "pages_visited": self._pages_visited,
+            "family_targets_skipped": self._family_targets_skipped,
+            "interaction_time_budget_hits": self._interaction_time_budget_hits,
+            "low_yield_page_stops": self._low_yield_page_stops,
+            "crawl_stop_reason": self._crawl_stop_reason,
+            "max_pages": self.config.budget.max_pages,
+            "rate_limit_rps": self.config.effective_rate_limit_rps,
             "llm_enabled": self.llm.enabled,
             "llm_calls": self.llm.calls,
             "llm_tokens": self.llm.tokens_used,

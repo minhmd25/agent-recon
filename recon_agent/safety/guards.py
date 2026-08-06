@@ -29,11 +29,11 @@ LOGOUT_RE: re.Pattern = re.compile(
 # merely "Save" or "Invite" is still unsafe to click during a read-only run.
 DENY_RE: re.Pattern = re.compile(
     r"\b("
-    r"delete|remove|destroy|drop|wipe|reset|"
+    r"delete|remove|destroy|drop|wipe|reset|refresh|regenerate|"
     r"deactivate|close\s+account|pay|checkout|purchase|"
     r"subscribe|upgrade|start\s+(?:free\s+)?trial|get\s+access|"
     r"buy\s+now|order\s+now|place\s+order|donate|"
-    r"confirm|unsubscribe|send|publish|submit\s+order|"
+    r"confirm|unsubscribe|send|publish|submit(?:\s+order)?|"
     r"save|update|create|invite|approve|upload|apply|"
     r"add|edit|archive|ban|enable|disable|accept|reject|"
     r"xóa|hủy|thanh\s?toán|đăng\s?ký|nâng\s?cấp|mua\s+ngay|"

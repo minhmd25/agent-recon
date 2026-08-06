@@ -163,6 +163,71 @@ def test_empty_form_actions_resolve_per_route_before_dedup():
     assert len(s.forms) == 2
 
 
+def test_shared_footer_form_is_deduped_across_routes():
+    s = EndpointStore()
+    common = {
+        "method": "get",
+        "fields": [{"name": "email", "type": "email"}],
+        "ui_selector": "main > footer > div > form",
+    }
+    s.add_form(FormSpec(action="https://x.io/one", **common))
+    s.add_form(FormSpec(action="https://x.io/two", **common))
+
+    assert len(s.forms) == 1
+
+
+def test_export_separates_api_documents_navigation_candidates_and_assets():
+    s = EndpointStore()
+    s.add_api("GET", "https://x.io/api/users", resource_type="fetch")
+    s.add_api("GET", "https://x.io/page", resource_type="document")
+    s.add_api("GET", "https://x.io/page?_rsc=x", resource_type="fetch")
+    s.add_api("GET", "https://x.io/logo.svg", resource_type="fetch")
+    s.add_api("GET", "https://x.io/api/inferred", source="js_bundle")
+
+    out = s.export()
+    assert out["stats"] | {
+        "api_count": 1,
+        "candidate_count": 1,
+        "document_count": 1,
+        "navigation_count": 1,
+        "static_asset_count": 1,
+        "surface_count": 5,
+    } == out["stats"]
+    assert {endpoint["kind"] for endpoint in out["api_endpoints"]} == {
+        "api", "candidate", "document", "navigation", "static_asset"
+    }
+
+
+def test_strong_document_observation_replaces_weak_bundle_resource_type():
+    s = EndpointStore()
+    s.add_api("GET", "https://x.io/contact", source="js_bundle")
+    s.add_api(
+        "GET",
+        "https://x.io/contact",
+        resource_type="document",
+        source="network",
+        status=200,
+    )
+
+    endpoint = s.export()["api_endpoints"][0]
+    assert endpoint["resource_type"] == "document"
+    assert endpoint["kind"] == "document"
+
+
+def test_success_and_blocked_counts_use_actionable_apis_only():
+    s = EndpointStore()
+    s.add_api("GET", "https://x.io/api/ok", status=200)
+    s.add_api("GET", "https://x.io/api/private", status=401)
+    s.add_api("GET", "https://x.io/page", resource_type="document", status=200)
+    s.add_api("GET", "https://x.io/blocked", resource_type="document", status=403)
+
+    stats = s.export()["stats"]
+    assert stats["successful_count"] == 1
+    assert stats["blocked_count"] == 1
+    assert stats["successful_surface_count"] == 2
+    assert stats["blocked_surface_count"] == 2
+
+
 def test_export_is_json_safe():
     import json
 

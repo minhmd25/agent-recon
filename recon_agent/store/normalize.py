@@ -31,6 +31,18 @@ _STATIC_EXT = (
     ".ppt", ".pptx",
 )
 
+_TRACKING_QUERY_KEYS = frozenset(
+    {
+        "from", "source", "ref", "referrer", "referral", "campaign",
+        "gclid", "fbclid", "msclkid", "mc_cid", "mc_eid",
+    }
+)
+
+
+def _is_tracking_query_key(key: str) -> bool:
+    lowered = key.lower()
+    return lowered in _TRACKING_QUERY_KEYS or lowered.startswith("utm_")
+
 
 def _template_segment(seg: str, position: int, sibling_counts: dict[int, int] | None,
                       max_distinct: int, min_slug_position: int,
@@ -156,6 +168,7 @@ def normalize_url(
     drop_query_values: bool = False,
     sibling_counts: dict[int, int] | None = None,
     max_distinct: int = 12,
+    drop_tracking_params: bool = False,
 ) -> str:
     """Canonicalize a URL for dedup.
 
@@ -173,6 +186,12 @@ def normalize_url(
     # query: sort keys; optionally blank the values
     if parsed.query:
         pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        if drop_tracking_params:
+            pairs = [
+                (key, value)
+                for key, value in pairs
+                if not _is_tracking_query_key(key)
+            ]
         if drop_query_values:
             pairs = [(k, "") for k, _ in pairs]
         pairs.sort(key=lambda kv: kv[0])

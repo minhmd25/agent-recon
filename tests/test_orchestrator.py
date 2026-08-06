@@ -1,11 +1,12 @@
 """Orchestrator lifecycle and hard-gate tests."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
 from recon_agent.config import LLMConfig, ReconConfig
-from recon_agent.orchestrator import ReconOrchestrator
+from recon_agent.orchestrator import ReconOrchestrator, _sample_sitemap_seeds
 from recon_agent.store.models import FormSpec
 
 
@@ -34,6 +35,25 @@ async def test_require_auth_aborts_and_closes_engine_before_crawl():
 
     assert engine.started is True
     assert engine.stopped is True
+
+
+def test_sitemap_sampling_caps_high_cardinality_intermediate_slugs():
+    urls = [
+        f"https://example.test/models/model-{index}/providers" for index in range(40)
+    ] + [
+        "https://example.test/models/recommend/providers",
+        "https://example.test/docs/api",
+        "https://example.test/contact",
+    ]
+
+    selected = _sample_sitemap_seeds(
+        urls, total_limit=20, per_template=3, threshold=8
+    )
+
+    model_slugs = [url for url in selected if "/models/model-" in url]
+    assert len(model_slugs) == 3
+    assert "https://example.test/models/recommend/providers" in selected
+    assert "https://example.test/docs/api" in selected
 
 
 class _RobotsEngine:
@@ -143,6 +163,33 @@ async def test_form_submission_dedup_is_scoped_to_crawl_route():
     await orchestrator._handle_form(changed_form, "https://example.test/orders")
 
     assert len(submitted_routes) == 3
+
+
+@pytest.mark.asyncio
+async def test_cancelled_crawl_preserves_navigator_progress(monkeypatch):
+    class _CancelledNavigator:
+        pages_visited = 17
+        family_targets_skipped = 23
+        interaction_time_budget_hits = 4
+        low_yield_page_stops = 6
+        stop_reason = ""
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def crawl(self, *_args, **_kwargs):
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr("recon_agent.orchestrator.SpaNavigator", _CancelledNavigator)
+    orchestrator = ReconOrchestrator(ReconConfig(target_url="https://example.test/"))
+
+    with pytest.raises(asyncio.CancelledError):
+        await orchestrator._phase2_crawl()
+
+    assert orchestrator._pages_visited == 17
+    assert orchestrator._family_targets_skipped == 23
+    assert orchestrator._interaction_time_budget_hits == 4
+    assert orchestrator._low_yield_page_stops == 6
 
 
 class _Control:

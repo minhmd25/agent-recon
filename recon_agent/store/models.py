@@ -51,9 +51,12 @@ class ApiEndpoint:
         for ex in other.raw_examples:
             if ex not in self.raw_examples and len(self.raw_examples) < 5:
                 self.raw_examples.append(ex)
-        # Keep the strongest-evidence source label.
+        # Keep the strongest-evidence source label and its observed resource
+        # type. This prevents a weak bundle guess (defaulting to ``xhr``) from
+        # making a later, real document navigation look like an API call.
         if self._SOURCE_RANK.get(other.source, 0) > self._SOURCE_RANK.get(self.source, 0):
             self.source = other.source
+            self.resource_type = other.resource_type
         if self.category is None and other.category is not None:
             self.category = other.category
 

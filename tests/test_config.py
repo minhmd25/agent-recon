@@ -24,3 +24,11 @@ def test_invalid_url_override_is_rejected(tmp_path):
 
     with pytest.raises(ValidationError):
         build_config(parse_args(["--config", str(path), "--url", "not-a-url"]))
+
+
+def test_safe_mode_gets_conservative_default_rate_limit():
+    config = build_config(parse_args(["--url", "https://example.test", "--safe-mode"]))
+    assert config.effective_rate_limit_rps == 2.0
+
+    config.safety.rate_limit_rps = 7
+    assert config.effective_rate_limit_rps == 7

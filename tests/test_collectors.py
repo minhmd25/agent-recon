@@ -1,8 +1,11 @@
 """Network collector regressions for request signatures and script ordering."""
 
 import json
+from types import SimpleNamespace
 
-from recon_agent.browser.collectors import NetworkCollector, _param_names
+import pytest
+
+from recon_agent.browser.collectors import NetworkCollector, _param_names, drain_routes
 from recon_agent.config import ScopeConfig
 from recon_agent.safety.scope import ScopeGuard
 from recon_agent.store.endpoint_store import EndpointStore
@@ -74,3 +77,48 @@ def test_script_urls_preserve_first_seen_order():
     collector._on_request(first)
 
     assert collector.script_urls == [first.url, second.url]
+
+
+@pytest.mark.asyncio
+async def test_replace_state_document_anchor_is_not_recorded_as_spa_route():
+    class _Page:
+        url = "https://example.test/docs#authentication"
+
+        async def evaluate(self, expression, value=None):
+            if value is None:
+                return [
+                    {
+                        "path": "/docs#authentication",
+                        "type": "replaceState",
+                    }
+                ]
+            return value == "authentication"
+
+    store = EndpointStore()
+    discovered = await drain_routes(_Page(), store)
+
+    assert discovered == []
+    assert store.routes == []
+
+
+def test_collector_tracks_challenges_and_endpoint_sequence():
+    store = EndpointStore()
+    collector = NetworkCollector(
+        store, ScopeGuard(ScopeConfig(hosts=["example.test"]))
+    )
+    marker = collector.mark()
+    collector._on_request(_Request("https://example.test/api/one", method="GET"))
+    assert collector.keys_since(marker) == [store.api_endpoints[0].key()]
+
+    response = SimpleNamespace(
+        url="https://example.test/.well-known/vercel/security/request-challenge",
+        status=708,
+        request=_Request(
+            "https://example.test/.well-known/vercel/security/request-challenge",
+            resource_type="document",
+            method="GET",
+        ),
+    )
+    collector._on_response(response)
+    assert collector.challenge_detected is True
+    assert collector.consecutive_blocked_documents == 1

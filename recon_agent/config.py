@@ -69,6 +69,32 @@ class BudgetConfig(BaseModel):
     # it keeps producing controls or click failures indefinitely.
     max_interactions_per_page: int = 50
     max_consecutive_interaction_failures: int = 5
+    # Successful clicks can still be low-yield (for example, cycling every
+    # column/tab on a leaderboard). Stop after a bounded dry streak and cap the
+    # wall-clock time spent exploring one page, even when every click succeeds.
+    max_consecutive_no_discovery_interactions: int = 5
+    max_interaction_seconds_per_page: float = 20.0
+    # Sitemap URLs are passive hints, not a second crawl budget. Keep them from
+    # starving routes discovered from the live application and sample repeated
+    # URL families (for example /models/<slug>/providers) instead of visiting
+    # every member.
+    max_sitemap_urls: int = 60
+    max_sitemap_urls_per_template: int = 2
+    # Apply the same family quota to links/routes discovered dynamically. This
+    # retains representative coverage without crawling hundreds of equivalent
+    # product/detail siblings.
+    max_pages_per_url_template: int = 5
+    # Once this many sibling pages hit the interaction-failure ceiling, later
+    # pages in that family are harvested passively but not clicked.
+    max_failed_pages_per_template: int = 2
+    # Stop politely when the target starts rejecting consecutive page loads or
+    # presents a known anti-automation challenge. A later run can resume with a
+    # lower rate instead of spending the whole budget on 403 responses.
+    max_consecutive_blocked_pages: int = 10
+    stop_on_challenge: bool = True
+    # A page budget alone is not a runtime budget: rich SPAs can spend a minute
+    # clicking controls on one route. Zero disables this wall-clock ceiling.
+    max_crawl_seconds: float = 600.0
     # Beyond this many distinct sibling values at one path position, treat the
     # segment as a parameter (collapse to {slug}) — kills calendar/faceted traps.
     max_distinct_per_segment: int = 12
@@ -136,6 +162,19 @@ class ReconConfig(BaseModel):
             if host:
                 self.scope.hosts = [host]
         return self
+
+    @property
+    def effective_rate_limit_rps(self) -> float | None:
+        """Return the explicit rate, or a conservative safe-mode default.
+
+        Historically ``safe_mode`` still ran page visits and clicks flat-out
+        unless a rate was repeated in every config. That made safe scans prone
+        to WAF challenges. Aggressive mode keeps the old unlimited default;
+        safe mode defaults to two top-level actions per second.
+        """
+        if self.safety.rate_limit_rps is not None:
+            return self.safety.rate_limit_rps
+        return 2.0 if self.safety.safe_mode else None
 
     @classmethod
     def from_yaml(cls, path: str, *, target_url: str | None = None) -> ReconConfig:

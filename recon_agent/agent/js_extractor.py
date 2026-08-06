@@ -76,6 +76,11 @@ _ASSET_EXT = (
 
 # Single-segment paths that are almost always noise, not endpoints.
 _NOISE_PATHS = frozenset({"/", "//"})
+_ENDPOINT_PREFIX_RE = re.compile(
+    r"^/(?:api(?:/|$)|v\d+(?:/|$)|graphql(?:/|$)|gql(?:/|$)|rest(?:/|$)|"
+    r"ajax(?:/|$)|rpc(?:/|$)|trpc(?:/|$)|\.well-known(?:/|$))",
+    re.IGNORECASE,
+)
 
 
 def _looks_like_asset(path: str) -> bool:
@@ -85,7 +90,7 @@ def _looks_like_asset(path: str) -> bool:
     return head.lower().endswith(_ASSET_EXT)
 
 
-def _acceptable(path: str) -> bool:
+def _acceptable(path: str, *, allow_generic: bool = False) -> bool:
     """Filter out obvious non-endpoints from a candidate path literal."""
     if path in _NOISE_PATHS or len(path) < 2:
         return False
@@ -100,16 +105,22 @@ def _acceptable(path: str) -> bool:
     # Reject pure-punctuation or regex-looking fragments (e.g. "/." , "/{}").
     if not any(c.isalnum() for c in path):
         return False
+    # A quoted path literal by itself is commonly a page route, schema string,
+    # or vendor-library constant. Only endpoint-shaped namespaces are accepted
+    # without request-call context. fetch/axios/XHR extraction passes
+    # allow_generic=True because the call site itself is strong evidence.
+    if not allow_generic and not _ENDPOINT_PREFIX_RE.match(path):
+        return False
     return True
 
 
-def _acceptable_target(value: str) -> bool:
+def _acceptable_target(value: str, *, allow_generic: bool = False) -> bool:
     if value.lower().startswith(("http://", "https://")):
         parts = urlsplit(value)
         if not parts.netloc or not parts.path:
             return False
         return not _looks_like_asset(value) or parts.path.lower().startswith(("/api/", "/v"))
-    return _acceptable(value)
+    return _acceptable(value, allow_generic=allow_generic)
 
 
 def regex_extract_endpoints(js_text: str) -> list[str]:
@@ -160,7 +171,7 @@ def regex_extract_requests(js_text: str) -> list[tuple[str, str]]:
 
     def add(method: str, path: str) -> None:
         item = (method.upper(), path.rstrip("."))
-        if _acceptable_target(item[1]) and item not in seen:
+        if _acceptable_target(item[1], allow_generic=True) and item not in seen:
             seen.add(item)
             found.append(item)
 
@@ -185,7 +196,7 @@ def regex_extract_absolute_urls(js_text: str) -> list[str]:
     found: list[str] = []
     for match in _RE_ABSOLUTE_URL.finditer(js_text):
         value = match.group(1).rstrip(".")
-        if _acceptable_target(value) and value not in seen:
+        if _acceptable_target(value, allow_generic=True) and value not in seen:
             seen.add(value)
             found.append(value)
     return found
@@ -233,7 +244,7 @@ async def llm_extract_endpoints(js_chunk: str, client: LLMClient) -> list[str]:
     ordered: list[str] = []
     for item in raw:
         path = str(item).strip()
-        if path and path not in seen:
+        if path and _acceptable(path) and path not in seen:
             seen.add(path)
             ordered.append(path)
     return ordered

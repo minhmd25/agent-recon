@@ -16,13 +16,19 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urljoin, urlparse, urlsplit
 
 from ..safety.scope import ScopeGuard
 from ..store.endpoint_store import EndpointStore
 
 # Resource types that are "real" recon targets vs static noise.
 _INTERESTING = {"xhr", "fetch", "websocket", "eventsource", "document"}
+_BLOCKING_DOCUMENT_STATUSES = {403, 429, 503, 708}
+_CHALLENGE_PATH_RE = re.compile(
+    r"(?:/\.well-known/(?:vercel/)?security/request-challenge|"
+    r"/cdn-cgi/challenge-platform/|/(?:bot-)?challenge(?:/|$))",
+    re.IGNORECASE,
+)
 
 
 def _param_names(
@@ -98,6 +104,23 @@ class NetworkCollector:
         self.script_urls: list[str] = []
         self._seen_script_urls: set[str] = set()
         self._attached_pages: set[int] = set()
+        self._observed_endpoint_keys: list[str] = []
+        self.consecutive_blocked_documents = 0
+        self.challenge_detected = False
+        self.challenge_url: str | None = None
+
+    def mark(self) -> int:
+        """Return a cursor for route-to-request trigger attribution."""
+        return len(self._observed_endpoint_keys)
+
+    def keys_since(self, marker: int) -> list[str]:
+        """Return unique endpoint keys observed since ``marker`` in order."""
+        return list(dict.fromkeys(self._observed_endpoint_keys[marker:]))
+
+    def _notice_challenge(self, url: str, status: int | None = None) -> None:
+        if _CHALLENGE_PATH_RE.search(url) or status == 708:
+            self.challenge_detected = True
+            self.challenge_url = url
 
     def _record_script(self, url: str) -> None:
         """Remember a script once while preserving network discovery order."""
@@ -128,6 +151,7 @@ class NetworkCollector:
             url = request.url
             if not self.scope.in_scope(url):
                 return
+            self._notice_challenge(url)
             rtype = request.resource_type
             if rtype == "script":
                 self._record_script(url)
@@ -135,7 +159,7 @@ class NetworkCollector:
             if rtype not in _INTERESTING:
                 return
             method = "WS" if rtype == "websocket" else request.method
-            self.store.add_api(
+            endpoint = self.store.add_api(
                 method,
                 url,
                 resource_type=rtype,
@@ -147,6 +171,7 @@ class NetworkCollector:
                 ),
                 operation_names=_operation_names(request.post_data),
             )
+            self._observed_endpoint_keys.append(endpoint.key())
         except Exception:
             # Never let a collector error break navigation.
             pass
@@ -157,6 +182,12 @@ class NetworkCollector:
             if not self.scope.in_scope(url):
                 return
             req = response.request
+            self._notice_challenge(url, response.status)
+            if req.resource_type == "document":
+                if response.status in _BLOCKING_DOCUMENT_STATUSES:
+                    self.consecutive_blocked_documents += 1
+                else:
+                    self.consecutive_blocked_documents = 0
             if req.resource_type == "script":
                 self._record_script(url)
                 return
@@ -237,6 +268,31 @@ async def drain_routes(page, store: EndpointStore) -> list[str]:
         # /api/v1/search) as UI routes, violating the route/endpoint split.
         if via == "initial":
             continue
+        # Frameworks frequently call replaceState for ordinary documentation
+        # anchors. If the fragment targets an element in the current document,
+        # it is scroll state rather than a SPA route and must not enter the BFS.
+        try:
+            resolved = urlsplit(urljoin(page.url, path))
+            current = urlsplit(page.url)
+            fragment = resolved.fragment
+            router_hash = fragment.startswith(("/", "!"))
+            same_document = (
+                resolved.scheme == current.scheme
+                and resolved.netloc == current.netloc
+                and resolved.path == current.path
+                and resolved.query == current.query
+            )
+            if fragment and not router_hash and same_document:
+                target = unquote(fragment)
+                target_exists = await page.evaluate(
+                    "(id) => Boolean(document.getElementById(id) || "
+                    "document.getElementsByName(id).length)",
+                    target,
+                )
+                if target in {"", "top"} or target_exists:
+                    continue
+        except Exception:
+            pass
         if not store.has_route(path):
             store.add_route(path, discovered_via=via)
             new_paths.append(path)

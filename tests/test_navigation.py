@@ -5,10 +5,20 @@ from types import SimpleNamespace
 import pytest
 
 from recon_agent.browser.spa_nav import SpaNavigator
+from recon_agent.browser.url_families import UrlFamilyTracker
 from recon_agent.config import ReconConfig
 from recon_agent.safety.rate_limit import RateLimiter
 from recon_agent.safety.scope import ScopeGuard
 from recon_agent.store.endpoint_store import EndpointStore
+
+_EMPTY_DOM = {
+    "links": [],
+    "forms": [],
+    "buttons": [],
+    "inputs": [],
+    "api_endpoints": [],
+    "active_modal": None,
+}
 
 
 class _Engine:
@@ -86,6 +96,190 @@ async def test_crawl_visits_distinct_query_and_hash_states():
         "https://example.test/app#users",
         "https://example.test/app#!users",
     ]
+
+
+@pytest.mark.asyncio
+async def test_live_routes_are_explored_before_sitemap_seed_backlog():
+    nav = _navigator()
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    visited = []
+
+    async def visit(url):
+        visited.append(url)
+        nav.engine.page.url = url
+
+    async def explore(base_state, depth):
+        if base_state.endswith("/root"):
+            return ["/live-route"]
+        return []
+
+    nav._visit_base = visit
+    nav._explore_current = explore
+    await nav.crawl(
+        "https://example.test/root",
+        seeds=[
+            "https://example.test/sitemap-one",
+            "https://example.test/sitemap-two",
+        ],
+    )
+
+    assert visited[:3] == [
+        "https://example.test/root",
+        "https://example.test/live-route",
+        "https://example.test/sitemap-one",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_route_family_quota_caps_intermediate_slugs():
+    nav = _navigator()
+    nav.config.budget.max_pages_per_url_template = 2
+    nav._family_tracker = UrlFamilyTracker(3)
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    visited = []
+
+    async def visit(url):
+        visited.append(url)
+        nav.engine.page.url = url
+
+    async def explore(base_state, depth):
+        if base_state.endswith("/root"):
+            return [f"/models/model-{index}/providers" for index in range(20)]
+        return []
+
+    nav._visit_base = visit
+    nav._explore_current = explore
+    await nav.crawl("https://example.test/root")
+
+    model_pages = [url for url in visited if "/models/" in url]
+    assert len(model_pages) == 2
+    assert nav.family_targets_skipped == 18
+
+
+@pytest.mark.asyncio
+async def test_dynamic_family_quota_retroactively_caps_incremental_discovery():
+    nav = _navigator()
+    nav.config.budget.max_pages_per_url_template = 2
+    nav._family_tracker = UrlFamilyTracker(3)
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    visited = []
+
+    async def visit(url):
+        visited.append(url)
+        nav.engine.page.url = url
+
+    async def explore(base_state, depth):
+        if base_state.endswith("/root"):
+            return ["/models/model-0/providers"]
+        if "/models/model-" in base_state:
+            index = int(base_state.split("model-")[1].split("/")[0])
+            return [f"/models/model-{index + 1}/providers"]
+        return []
+
+    nav._visit_base = visit
+    nav._explore_current = explore
+    await nav.crawl("https://example.test/root")
+
+    assert len([url for url in visited if "/models/" in url]) == 2
+    assert nav.family_targets_skipped == 1
+
+
+@pytest.mark.asyncio
+async def test_crawl_time_budget_stops_before_draining_queue(monkeypatch):
+    nav = _navigator()
+    nav.config.budget.max_crawl_seconds = 1
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr(
+        "recon_agent.browser.spa_nav.time.monotonic",
+        lambda: next(ticks, 2.0),
+    )
+
+    await nav.crawl(
+        "https://example.test/root",
+        seeds=["https://example.test/never-visited"],
+    )
+
+    assert nav.pages_visited == 0
+    assert nav.stop_reason == "crawl time budget exhausted (1s)"
+
+
+@pytest.mark.asyncio
+async def test_low_yield_click_streak_stops_page_exploration(monkeypatch):
+    nav = _navigator()
+    nav.config.budget.max_interactions_per_page = 10
+    nav.config.budget.max_consecutive_no_discovery_interactions = 3
+    nav.config.budget.max_interaction_seconds_per_page = 0
+    base = "https://example.test/root"
+    nav.engine.page = SimpleNamespace(url=base)
+    buttons = [
+        {
+            "selector": f"#button-{index}",
+            "text": f"Button {index}",
+            "visible": True,
+            "enabled": True,
+        }
+        for index in range(10)
+    ]
+    raw = {**_EMPTY_DOM, "buttons": buttons}
+    clicks = []
+
+    async def extract(_page):
+        return raw
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    async def no_routes(*_args, **_kwargs):
+        return []
+
+    async def click(selector, _label):
+        clicks.append(selector)
+        return "ok"
+
+    monkeypatch.setattr("recon_agent.browser.spa_nav.extract_interactions", extract)
+    monkeypatch.setattr("recon_agent.browser.spa_nav.drain_init_calls", no_op)
+    monkeypatch.setattr("recon_agent.browser.spa_nav.drain_routes", no_routes)
+    nav._reveal_lazy_content = no_op
+    nav._record_route_triggers = no_op
+    nav._safe_click = click
+
+    await nav._explore_current(base, 0)
+
+    assert len(clicks) == 3
+    assert nav.low_yield_page_stops == 1
+
+
+@pytest.mark.asyncio
+async def test_challenge_detection_stops_seed_queue_immediately():
+    nav = _navigator()
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    nav.engine.collector = SimpleNamespace(
+        challenge_detected=True,
+        challenge_url="https://example.test/.well-known/vercel/security/request-challenge",
+        consecutive_blocked_documents=0,
+    )
+    visited = []
+
+    async def visit(url):
+        visited.append(url)
+        nav.engine.page.url = url
+
+    nav._visit_base = visit
+    await nav.crawl(
+        "https://example.test/root",
+        seeds=["https://example.test/never-visited"],
+    )
+
+    assert visited == ["https://example.test/root"]
+    assert nav.stop_reason.startswith("anti-automation challenge detected")
+
+
+def test_auth_page_detection_covers_common_route_shapes():
+    nav = _navigator()
+    assert nav._is_auth_page("https://example.test/login")
+    assert nav._is_auth_page("https://example.test/account/sign-in?next=/admin")
+    assert not nav._is_auth_page("https://example.test/articles/login-security")
 
 
 def test_content_anchors_are_skipped_but_plain_hash_routes_are_kept():
