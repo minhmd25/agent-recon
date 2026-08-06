@@ -177,14 +177,22 @@ def normalize_url(
     else:
         query = ""
 
-    # fragment handling
+    # Fragment handling. In crawl mode every non-empty fragment is preserved:
+    # routers commonly use #users and #!users in addition to #/users. Ordinary
+    # endpoint normalization leaves spa_hash_routing=False and still drops it.
     fragment = ""
-    if spa_hash_routing and parsed.fragment.startswith("/"):
-        # hash route IS the route — template it too
-        fragment = template_path(
-            parsed.fragment, sibling_counts=sibling_counts, max_distinct=max_distinct
-        ).lstrip("/")
-        fragment = "/" + fragment if parsed.fragment.startswith("/") else fragment
+    if spa_hash_routing and parsed.fragment:
+        raw_fragment = parsed.fragment
+        bang = "!" if raw_fragment.startswith("!") else ""
+        route_fragment = raw_fragment[1:] if bang else raw_fragment
+        had_leading_slash = route_fragment.startswith("/")
+        route_path = route_fragment if had_leading_slash else "/" + route_fragment
+        templated_fragment = template_path(
+            route_path, sibling_counts=sibling_counts, max_distinct=max_distinct
+        )
+        if not had_leading_slash:
+            templated_fragment = templated_fragment.lstrip("/")
+        fragment = bang + templated_fragment
 
     rebuilt = urlunparse(
         (parsed.scheme, parsed.netloc, templated_path, "", query, fragment)

@@ -30,6 +30,9 @@ async def test_full_pipeline_offline(tmp_path):
 
         # A form submit must not be repeated by the generic button crawler.
         assert server.request_counts["/api/v1/users/invite"] == 1
+        # Complex controls must be handled by check/select/set_input_files and
+        # still produce exactly one real request.
+        assert server.request_counts["/api/v1/users/preferences"] == 1
 
     export = result["export"]
     endpoints = export["api_endpoints"]
@@ -49,6 +52,11 @@ async def test_full_pipeline_offline(tmp_path):
     # aggressive form submit (mutating POST) actually happened
     assert any(e["method"] == "POST" and "users/invite" in e["url_template"]
                for e in endpoints if e["source"] == "network"), net_templates
+    assert any(
+        e["method"] == "POST" and "users/preferences" in e["url_template"]
+        for e in endpoints
+        if e["source"] == "network"
+    ), net_templates
 
     # --- id templating: users/42 and users/99 dedup to one {id} --------------
     user_id_eps = [t for t in net_templates if "/api/v1/users/" in t]
@@ -77,12 +85,17 @@ async def test_full_pipeline_offline(tmp_path):
         e["resource_type"] == "eventsource" and e["url_template"].endswith("/api/events")
         for e in endpoints
     )
-    assert any(
-        e["method"] == "POST"
-        and e["url_template"].endswith("/graphql")
-        and "DashboardSummary" in e["operation_names"]
+    graphql_endpoints = [
+        e
         for e in endpoints
-    )
+        if e["method"] == "POST" and e["url_template"].endswith("/graphql")
+    ]
+    assert len(graphql_endpoints) == 1, graphql_endpoints
+    assert graphql_endpoints[0]["operation_names"] == [
+        "DashboardSummary",
+        "RecentActivity",
+    ]
+    assert graphql_endpoints[0]["param_names"] == ["operationName", "query"]
     for suffix in (
         "/api/frame/loaded",
         "/api/popup/loaded",

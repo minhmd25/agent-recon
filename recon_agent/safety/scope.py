@@ -33,8 +33,10 @@ class ScopeGuard:
         self.config = scope_config
         # Normalize the allow-list once: lower-cased hostnames, port stripped.
         self._hosts: list[str] = [self._host_only(h) for h in scope_config.hosts if h]
-        # (is_allow, pattern) rules parsed from the User-agent: * group(s).
-        self._robots_rules: list[tuple[bool, str]] = []
+        # origin -> [(is_allow, pattern)] parsed from User-agent: * groups.
+        # A wildcard entry keeps set_robots(text) backwards compatible for
+        # callers/tests that do not know the source origin.
+        self._robots_rules: dict[str, list[tuple[bool, str]]] = {}
 
     # ---- host scope ----------------------------------------------------------
 
@@ -80,13 +82,21 @@ class ScopeGuard:
 
     # ---- robots.txt ----------------------------------------------------------
 
-    def set_robots(self, robots_txt: str) -> None:
+    @staticmethod
+    def _origin(url: str) -> str:
+        parsed = urlparse(url)
+        if not parsed.scheme or not parsed.netloc:
+            return ""
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    def set_robots(self, robots_txt: str, *, origin: str | None = None) -> None:
         """Parse Disallow rules under ``User-agent: *`` from a robots.txt body.
 
         Only the wildcard group is honoured — we do not present a custom UA, so
         the generic rules are the ones that apply to us. Rules are stored only
         for use when ``respect_robots`` is enabled; parsing is cheap and
-        harmless otherwise. Re-parsing replaces any previous rules.
+        harmless otherwise. Rules are isolated per origin; re-parsing one host
+        never replaces the policy loaded for another host.
         """
         rules: list[tuple[bool, str]] = []
         agents: set[str] = set()
@@ -109,7 +119,7 @@ class ScopeGuard:
                 directives_started = True
                 if "*" in agents and value:
                     rules.append((field == "allow", value))
-        self._robots_rules = rules
+        self._robots_rules[self._origin(origin) if origin else "*"] = rules
 
     def allowed_by_robots(self, url: str) -> bool:
         """True unless robots is respected AND the path is under a Disallow rule.
@@ -121,10 +131,16 @@ class ScopeGuard:
         """
         if not self.config.respect_robots:
             return True
-        path = urlparse(url).path or "/"
+        parsed = urlparse(url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        rules = self._robots_rules.get(
+            self._origin(url), self._robots_rules.get("*", [])
+        )
         matches = [
             (len(rule.rstrip("$")), is_allow)
-            for is_allow, rule in self._robots_rules
+            for is_allow, rule in rules
             if self._robots_match(rule, path)
         ]
         if not matches:

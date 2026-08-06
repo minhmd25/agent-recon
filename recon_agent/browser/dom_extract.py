@@ -85,6 +85,8 @@ DOM_EXTRACT_JS = r"""
       id: el.id || "",
       placeholder: el.getAttribute("placeholder") || "",
       required: el.hasAttribute("required"),
+      value: el.getAttribute("value") || "",
+      checked: Boolean(el.checked),
     };
     if (tag === "select") {
       // Capture option values so the heuristic filler can pick the first one.
@@ -216,8 +218,8 @@ async def extract_interactions(page) -> dict:
 def parse_forms(raw: dict, action_base: str = "") -> list[FormSpec]:
     """Convert the raw `forms` blob from DOM_EXTRACT_JS into FormSpec objects.
 
-    - `action` is resolved against `action_base` (the page URL) so relative form
-      actions become absolute; an empty action stays empty (it posts to self).
+    - `action` is resolved against `action_base` (the page URL) so relative and
+      empty actions become the actual absolute submission URL.
     - side_effect is intentionally left at the model default ("unknown");
       agent/gating.classify_side_effect sets it later.
     - ui_selector comes from the JS `selector`, else the form id, else an
@@ -227,9 +229,12 @@ def parse_forms(raw: dict, action_base: str = "") -> list[FormSpec]:
     specs: list[FormSpec] = []
     for index, fr in enumerate(forms_raw):
         action = fr.get("action", "") or ""
-        # Resolve relative actions against the page base when we have one.
-        if action and action_base:
-            action = urljoin(action_base, action)
+        # HTML forms with no action submit to the current document. Resolve that
+        # explicitly so structurally-identical forms on two routes do not merge.
+        if action_base:
+            from urllib.parse import urldefrag
+
+            action = urldefrag(urljoin(action_base, action))[0]
 
         # Prefer the JS-generated selector; fall back to an id selector, then
         # to a positional :nth-of-type so the form is always re-locatable.

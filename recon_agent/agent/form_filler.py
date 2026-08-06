@@ -67,7 +67,17 @@ def _heuristic_value(field: dict) -> str:
     options = field.get("options")
     if tag == "select" or options:
         if options:
-            first = options[0]
+            # Skip an empty placeholder when a real option exists; required
+            # selects commonly use value="" for "Choose one...".
+            first = next(
+                (
+                    item
+                    for item in options
+                    if (item.get("value") if isinstance(item, dict) else item)
+                    not in {None, ""}
+                ),
+                options[0],
+            )
             # options may be plain strings or {value/label} dicts.
             if isinstance(first, dict):
                 return str(first.get("value") or first.get("label") or "")
@@ -77,6 +87,8 @@ def _heuristic_value(field: dict) -> str:
     # checkbox toggles to "on" (the HTML default submitted value).
     if ftype == "checkbox":
         return "on"
+    if ftype == "radio":
+        return str(field.get("value") or "on")
 
     # Direct type match wins first.
     if ftype in _TYPE_DEFAULTS:

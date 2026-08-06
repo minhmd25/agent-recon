@@ -25,8 +25,15 @@ from ..store.endpoint_store import EndpointStore
 _INTERESTING = {"xhr", "fetch", "websocket", "eventsource", "document"}
 
 
-def _param_names(url: str, post_data: str | None) -> tuple[str, ...]:
-    """Collect query keys + (best-effort) body keys for dedup signature."""
+def _param_names(
+    url: str, post_data: str | None, content_type: str | None = None
+) -> tuple[str, ...]:
+    """Collect query keys and top-level body keys for a stable signature.
+
+    Body parsing is content-aware. Parsing JSON as URL-encoded data turns the
+    entire serialized object into a bogus parameter name and prevents GraphQL
+    operations from merging.
+    """
     from urllib.parse import parse_qsl
 
     names: set[str] = set()
@@ -34,17 +41,23 @@ def _param_names(url: str, post_data: str | None) -> tuple[str, ...]:
     if q:
         names.update(k for k, _ in parse_qsl(q, keep_blank_values=True))
     if post_data:
-        # try urlencoded body; JSON bodies are handled leniently
-        try:
-            names.update(k for k, _ in parse_qsl(post_data, keep_blank_values=True))
-        except Exception:
-            pass
         stripped = post_data.strip()
-        if stripped.startswith("{"):
+        media_type = (content_type or "").split(";", 1)[0].strip().lower()
+        is_json = media_type == "application/json" or media_type.endswith("+json")
+        if is_json or stripped.startswith(("{", "[")):
             try:
                 obj = json.loads(stripped)
                 if isinstance(obj, dict):
                     names.update(str(k) for k in obj.keys())
+                elif isinstance(obj, list):
+                    for item in obj:
+                        if isinstance(item, dict):
+                            names.update(str(k) for k in item.keys())
+            except Exception:
+                pass
+        elif media_type in {"", "application/x-www-form-urlencoded"}:
+            try:
+                names.update(k for k, _ in parse_qsl(post_data, keep_blank_values=True))
             except Exception:
                 pass
     return tuple(sorted(names))
@@ -82,8 +95,15 @@ class NetworkCollector:
     def __init__(self, store: EndpointStore, scope: ScopeGuard):
         self.store = store
         self.scope = scope
-        self.script_urls: set[str] = set()
+        self.script_urls: list[str] = []
+        self._seen_script_urls: set[str] = set()
         self._attached_pages: set[int] = set()
+
+    def _record_script(self, url: str) -> None:
+        """Remember a script once while preserving network discovery order."""
+        if url not in self._seen_script_urls:
+            self._seen_script_urls.add(url)
+            self.script_urls.append(url)
 
     def attach_context(self, context) -> None:
         """Capture traffic from every page/frame/worker in the browser context."""
@@ -110,7 +130,7 @@ class NetworkCollector:
                 return
             rtype = request.resource_type
             if rtype == "script":
-                self.script_urls.add(url)
+                self._record_script(url)
                 return
             if rtype not in _INTERESTING:
                 return
@@ -120,7 +140,11 @@ class NetworkCollector:
                 url,
                 resource_type=rtype,
                 source="network",
-                param_names=_param_names(url, request.post_data),
+                param_names=_param_names(
+                    url,
+                    request.post_data,
+                    request.headers.get("content-type", ""),
+                ),
                 operation_names=_operation_names(request.post_data),
             )
         except Exception:
@@ -134,7 +158,7 @@ class NetworkCollector:
                 return
             req = response.request
             if req.resource_type == "script":
-                self.script_urls.add(url)
+                self._record_script(url)
                 return
             if req.resource_type not in _INTERESTING:
                 return

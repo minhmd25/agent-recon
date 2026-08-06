@@ -1,9 +1,12 @@
 """Orchestrator lifecycle and hard-gate tests."""
 
+from types import SimpleNamespace
+
 import pytest
 
-from recon_agent.config import ReconConfig
+from recon_agent.config import LLMConfig, ReconConfig
 from recon_agent.orchestrator import ReconOrchestrator
+from recon_agent.store.models import FormSpec
 
 
 class _Engine:
@@ -31,3 +34,247 @@ async def test_require_auth_aborts_and_closes_engine_before_crawl():
 
     assert engine.started is True
     assert engine.stopped is True
+
+
+class _RobotsEngine:
+    def __init__(self, robots="User-agent: *\nDisallow: /\n"):
+        self.robots = robots
+        self.events = []
+        self.page = SimpleNamespace(url="about:blank")
+
+    async def start(self):
+        self.events.append("start")
+
+    async def fetch_text(self, url):
+        self.events.append(("fetch", url))
+        return self.robots
+
+    async def goto(self, url):
+        self.events.append(("goto", url))
+
+    async def stop(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_robots_are_loaded_before_target_navigation_and_can_block_it():
+    config = ReconConfig(target_url="https://example.test/")
+    config.scope.respect_robots = True
+    orchestrator = ReconOrchestrator(config)
+    engine = _RobotsEngine()
+    orchestrator.engine = engine
+
+    await orchestrator._phase0_boot()
+    await orchestrator._phase1_passive()
+
+    assert engine.events[:2] == [
+        "start",
+        ("fetch", "https://example.test/robots.txt"),
+    ]
+    assert not any(event == ("goto", "https://example.test/") for event in engine.events)
+
+
+@pytest.mark.asyncio
+async def test_lazy_script_budget_counts_only_new_scripts():
+    old_scripts = [f"https://example.test/{index}.js" for index in range(100)]
+    lazy_script = "https://example.test/lazy-101.js"
+
+    class _Page:
+        async def evaluate(self, expression):
+            if "map(s => s.src)" in expression:
+                return old_scripts
+            return ""
+
+    class _ScriptEngine:
+        def __init__(self):
+            self.page = _Page()
+            self.collector = SimpleNamespace(script_urls=[*old_scripts, lazy_script])
+            self.fetched = []
+
+        async def fetch_text(self, url):
+            self.fetched.append(url)
+            return "fetch('/api/from-lazy')"
+
+    config = ReconConfig(target_url="https://example.test/")
+    config.llm = LLMConfig(enabled=False)
+    orchestrator = ReconOrchestrator(config)
+    engine = _ScriptEngine()
+    orchestrator.engine = engine
+    orchestrator._scanned_script_urls.update(old_scripts)
+
+    await orchestrator._scan_js_bundles()
+
+    assert engine.fetched == [lazy_script]
+    assert any(
+        endpoint.url_template.endswith("/api/from-lazy")
+        for endpoint in orchestrator.store.api_endpoints
+    )
+
+
+@pytest.mark.asyncio
+async def test_form_submission_dedup_is_scoped_to_crawl_route():
+    config = ReconConfig(target_url="https://example.test/")
+    config.llm = LLMConfig(enabled=False)
+    orchestrator = ReconOrchestrator(config)
+    orchestrator.engine.page = SimpleNamespace(url="https://example.test/users")
+    submitted_routes = []
+
+    async def record_submit(form, values):
+        submitted_routes.append(dict(values))
+        form.submitted = True
+
+    orchestrator._submit_form = record_submit
+    form = FormSpec(
+        action="https://example.test/search",
+        method="get",
+        fields=[{"tag": "input", "type": "search", "name": "q"}],
+        ui_selector="#search",
+    )
+
+    await orchestrator._handle_form(form, "https://example.test/users")
+    await orchestrator._handle_form(form, "https://example.test/orders")
+    await orchestrator._handle_form(form, "https://example.test/orders")
+    changed_form = FormSpec(
+        action="https://example.test/export",
+        method="get",
+        fields=[{"tag": "input", "type": "search", "name": "q"}],
+        ui_selector="#search",
+    )
+    await orchestrator._handle_form(changed_form, "https://example.test/orders")
+
+    assert len(submitted_routes) == 3
+
+
+class _Control:
+    def __init__(self):
+        self.calls = []
+
+    async def fill(self, value):
+        self.calls.append(("fill", value))
+
+    async def check(self):
+        self.calls.append(("check",))
+
+    async def uncheck(self):
+        self.calls.append(("uncheck",))
+
+    async def select_option(self, value):
+        self.calls.append(("select_option", value))
+
+    async def set_input_files(self, value):
+        self.calls.append(("set_input_files", value))
+
+
+class _SubmitButton(_Control):
+    def __init__(self, page, emit_request):
+        super().__init__()
+        self.page = page
+        self.emit_request = emit_request
+
+    async def click(self, timeout):
+        self.calls.append(("click", timeout))
+        if self.emit_request:
+            self.page.emit_request("https://example.test/api/forms")
+
+
+class _FormRoot:
+    def __init__(self, controls, button):
+        self.controls = controls
+        self.button = button
+
+    async def query_selector(self, selector):
+        if selector.startswith("button"):
+            return self.button
+        for name, control in self.controls.items():
+            if f'[name="{name}"]' in selector:
+                return control
+        return None
+
+
+class _Keyboard:
+    async def press(self, key):
+        pass
+
+
+class _FormPage:
+    def __init__(self, *, emit_request=True):
+        self.handlers = []
+        self.controls = {name: _Control() for name in ("title", "active", "role", "tier", "file")}
+        self.button = _SubmitButton(self, emit_request)
+        self.root = _FormRoot(self.controls, self.button)
+        self.keyboard = _Keyboard()
+
+    async def query_selector(self, selector):
+        return self.root if selector == "#complex" else None
+
+    def on(self, event, handler):
+        if event == "request":
+            self.handlers.append(handler)
+
+    def remove_listener(self, event, handler):
+        if event == "request":
+            self.handlers.remove(handler)
+
+    def emit_request(self, url):
+        for handler in list(self.handlers):
+            handler(SimpleNamespace(url=url))
+
+
+class _FormEngine:
+    def __init__(self, page):
+        self.page = page
+
+    async def wait_settled(self):
+        pass
+
+
+def _complex_form():
+    return FormSpec(
+        action="https://example.test/api/forms",
+        method="post",
+        ui_selector="#complex",
+        fields=[
+            {"tag": "input", "type": "text", "name": "title"},
+            {"tag": "input", "type": "checkbox", "name": "active"},
+            {"tag": "select", "type": "select", "name": "role"},
+            {"tag": "input", "type": "radio", "name": "tier"},
+            {"tag": "input", "type": "file", "name": "file"},
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_form_uses_control_specific_operations_and_confirms_request():
+    orchestrator = ReconOrchestrator(ReconConfig(target_url="https://example.test/"))
+    page = _FormPage(emit_request=True)
+    orchestrator.engine = _FormEngine(page)
+    form = _complex_form()
+
+    await orchestrator._submit_form(
+        form,
+        {"title": "test", "active": "on", "role": "admin", "tier": "pro", "file": "x"},
+    )
+
+    assert page.controls["title"].calls == [("fill", "test")]
+    assert page.controls["active"].calls == [("check",)]
+    assert page.controls["role"].calls == [("select_option", "admin")]
+    assert page.controls["tier"].calls == [("check",)]
+    upload = page.controls["file"].calls[0]
+    assert upload[0] == "set_input_files"
+    assert upload[1]["name"] == "recon-upload.txt"
+    assert form.submitted is True
+    assert form.skip_reason is None
+
+
+@pytest.mark.asyncio
+async def test_submit_form_is_not_marked_submitted_without_network_request():
+    orchestrator = ReconOrchestrator(ReconConfig(target_url="https://example.test/"))
+    page = _FormPage(emit_request=False)
+    orchestrator.engine = _FormEngine(page)
+    form = _complex_form()
+
+    await orchestrator._submit_form(form, {"title": "test"})
+
+    assert form.submitted is False
+    assert form.skip_reason == "submit produced no network request"
+    assert orchestrator.store.actions[-1].performed is False

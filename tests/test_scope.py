@@ -37,3 +37,25 @@ def test_robots_multiple_agents_and_allow_precedence():
     assert guard.allowed_by_robots("https://example.test/private/report") is False
     assert guard.allowed_by_robots("https://example.test/private/public/info") is True
     assert guard.allowed_by_robots("https://example.test/other-only") is True
+
+
+def test_robots_rules_are_isolated_per_origin():
+    guard = ScopeGuard(
+        ScopeConfig(
+            hosts=["app.example.test", "api.example.test"],
+            respect_robots=True,
+        )
+    )
+    guard.set_robots(
+        "User-agent: *\nDisallow: /private\n",
+        origin="https://app.example.test",
+    )
+    guard.set_robots(
+        "User-agent: *\nDisallow: /internal\n",
+        origin="https://api.example.test",
+    )
+
+    assert not guard.allowed_by_robots("https://app.example.test/private/x")
+    assert guard.allowed_by_robots("https://api.example.test/private/x")
+    assert not guard.allowed_by_robots("https://api.example.test/internal/x")
+    assert guard.allowed_by_robots("https://app.example.test/internal/x")

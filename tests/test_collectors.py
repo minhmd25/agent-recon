@@ -1,0 +1,76 @@
+"""Network collector regressions for request signatures and script ordering."""
+
+import json
+
+from recon_agent.browser.collectors import NetworkCollector, _param_names
+from recon_agent.config import ScopeConfig
+from recon_agent.safety.scope import ScopeGuard
+from recon_agent.store.endpoint_store import EndpointStore
+
+
+class _Request:
+    def __init__(self, url, *, resource_type="fetch", method="POST", body=None, headers=None):
+        self.url = url
+        self.resource_type = resource_type
+        self.method = method
+        self.post_data = body
+        self.headers = headers or {}
+
+
+def test_json_body_does_not_become_a_parameter_name():
+    body = json.dumps(
+        {
+            "operationName": "DashboardSummary",
+            "query": "query DashboardSummary { dashboard { total } }",
+        }
+    )
+
+    assert _param_names(
+        "https://example.test/graphql?tenant=one",
+        body,
+        "application/json; charset=utf-8",
+    ) == ("operationName", "query", "tenant")
+
+
+def test_graphql_operations_merge_through_real_collector_path():
+    store = EndpointStore()
+    scope = ScopeGuard(ScopeConfig(hosts=["example.test"]))
+    collector = NetworkCollector(store, scope)
+
+    for operation in ("ListUsers", "CreateUser"):
+        collector._on_request(
+            _Request(
+                "https://example.test/graphql",
+                body=json.dumps(
+                    {
+                        "operationName": operation,
+                        "query": f"query {operation} {{ users {{ id }} }}",
+                    }
+                ),
+                headers={"content-type": "application/json"},
+            )
+        )
+
+    assert len(store.api_endpoints) == 1
+    endpoint = store.api_endpoints[0]
+    assert endpoint.param_names == ("operationName", "query")
+    assert endpoint.operation_names == {"ListUsers", "CreateUser"}
+    assert not any("ListUsers" in name or "CreateUser" in name for name in endpoint.param_names)
+
+
+def test_script_urls_preserve_first_seen_order():
+    collector = NetworkCollector(
+        EndpointStore(), ScopeGuard(ScopeConfig(hosts=["example.test"]))
+    )
+    first = _Request(
+        "https://example.test/a.js", resource_type="script", method="GET"
+    )
+    second = _Request(
+        "https://example.test/lazy.js", resource_type="script", method="GET"
+    )
+
+    collector._on_request(first)
+    collector._on_request(second)
+    collector._on_request(first)
+
+    assert collector.script_urls == [first.url, second.url]

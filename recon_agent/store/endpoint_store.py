@@ -66,20 +66,39 @@ class EndpointStore:
         self._record_segments(path)
         return normalize_url(
             url,
-            spa_hash_routing=self.spa_hash_routing,
+            # Fragments are browser state and are never sent to an HTTP API.
+            # They belong exclusively to crawl_key(), not endpoint identity.
+            spa_hash_routing=False,
             drop_query_values=True,
             sibling_counts=self._sibling_counts_for(path),
             max_distinct=self.max_distinct,
         )
 
     def canonical_url(self, url: str) -> str:
-        """Return the store's canonical URL key for crawl-queue de-duplication.
+        """Return the canonical API endpoint URL.
 
-        Keeping queue normalization here makes crawl convergence use the same
-        rules as endpoint de-duplication (IDs, dates, query values and slug
-        cardinality) instead of maintaining a subtly different second engine.
+        Query values are intentionally removed so observations such as
+        ``/search?q=one`` and ``/search?q=two`` merge into one API signature.
         """
         return self._normalize(url)
+
+    def crawl_key(self, url: str) -> str:
+        """Return a crawl-state key without collapsing query/hash state.
+
+        API dedup and browser-state dedup have different semantics: query values
+        and hash routes frequently select different SPA screens and therefore
+        must remain distinct while crawling. Path IDs/slugs are still templated
+        to retain the existing crawl-trap protection.
+        """
+        path = urlparse(url).path
+        self._record_segments(path)
+        return normalize_url(
+            url,
+            spa_hash_routing=self.spa_hash_routing,
+            drop_query_values=False,
+            sibling_counts=self._sibling_counts_for(path),
+            max_distinct=self.max_distinct,
+        )
 
     # ---- API endpoints -------------------------------------------------------
 
@@ -119,6 +138,27 @@ class EndpointStore:
         if existing:
             existing.merge(ep)
             return existing
+
+        # Init-script observations intentionally carry no body details. Fold a
+        # weak (no-param) observation into the richer network signature for the
+        # same method/template instead of reporting a phantom duplicate. Keep
+        # genuinely different non-empty parameter signatures distinct.
+        same_endpoint = [
+            item
+            for item in self._api.values()
+            if item.method == ep.method and item.url_template == ep.url_template
+        ]
+        if not ep.param_names and same_endpoint:
+            same_endpoint[0].merge(ep)
+            return same_endpoint[0]
+        if len(same_endpoint) == 1 and not same_endpoint[0].param_names:
+            weak = same_endpoint[0]
+            del self._api[weak.key()]
+            weak.param_names = ep.param_names
+            weak.merge(ep)
+            self._api[weak.key()] = weak
+            return weak
+
         self._api[ep.key()] = ep
         # Stream each genuinely-new endpoint so the operator sees discovery live.
         log.info("+ %-4s %s  [%s]", ep.method, ep.url_template, source)

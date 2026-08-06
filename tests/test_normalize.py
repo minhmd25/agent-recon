@@ -93,6 +93,11 @@ class TestNormalizeUrl:
         out = normalize_url("https://x.io/#/settings/profile", spa_hash_routing=True)
         assert "#/settings/profile" in out or out.endswith("#/settings/profile")
 
+    @pytest.mark.parametrize("fragment", ["dashboard", "users", "!users", "!/users"])
+    def test_keeps_all_common_hash_route_styles_for_spa(self, fragment):
+        out = normalize_url(f"https://x.io/app#{fragment}", spa_hash_routing=True)
+        assert out.endswith(f"#{fragment}")
+
     def test_sorts_query_keys(self):
         a = normalize_url("https://x.io/s?b=2&a=1")
         b = normalize_url("https://x.io/s?a=1&b=2")
@@ -104,6 +109,11 @@ class TestNormalizeUrl:
                             drop_query_values=True)
         assert "q=" in out and "page=" in out
         assert "anything" not in out and "99" not in out
+
+    def test_query_values_can_be_preserved_for_crawl_state(self):
+        users = normalize_url("https://x.io/admin?tab=users")
+        roles = normalize_url("https://x.io/admin?tab=roles")
+        assert users != roles
 
     def test_templates_path_segments(self):
         out = normalize_url("https://x.io/api/users/42")

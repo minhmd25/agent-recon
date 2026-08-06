@@ -24,16 +24,19 @@ LOGOUT_RE: re.Pattern = re.compile(
     re.IGNORECASE,
 )
 
-# Full destructive deny-list — only consulted in safe_mode. Mirrors plan §5.2:
-# delete/remove/destroy/reset, account closure, payment/checkout, confirm/send/
-# publish, unsubscribe, plus the Vietnamese equivalents (xóa/hủy/thanh toán/
-# gửi/xác nhận).
+# Full mutating/destructive deny-list — only consulted in safe_mode. Besides
+# irreversible actions, include common CRUD/workflow verbs: a button labelled
+# merely "Save" or "Invite" is still unsafe to click during a read-only run.
 DENY_RE: re.Pattern = re.compile(
     r"\b("
     r"delete|remove|destroy|drop|wipe|reset|"
     r"deactivate|close\s+account|pay|checkout|purchase|"
     r"confirm|unsubscribe|send|publish|submit\s+order|"
-    r"xóa|hủy|thanh\s?toán|gửi|xác\s?nhận"
+    r"save|update|create|invite|approve|upload|apply|"
+    r"add|edit|archive|ban|enable|disable|accept|reject|"
+    r"xóa|hủy|thanh\s?toán|gửi|xác\s?nhận|"
+    r"lưu|cập\s?nhật|tạo|mời|phê\s?duyệt|tải\s?lên|áp\s?dụng|"
+    r"thêm|sửa|lưu\s?trữ|chấp\s?nhận|từ\s?chối"
     r")\b",
     re.IGNORECASE,
 )

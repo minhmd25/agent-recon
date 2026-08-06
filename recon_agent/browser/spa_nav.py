@@ -74,7 +74,7 @@ class SpaNavigator:
             target, depth = queue.pop(0)
             if depth > self.config.budget.max_depth:
                 continue
-            target_key = self.store.canonical_url(target)
+            target_key = self.store.crawl_key(target)
             if target_key in seen_targets:
                 continue
             seen_targets.add(target_key)
@@ -96,7 +96,7 @@ class SpaNavigator:
             new_routes = await self._explore_current(base_state, depth)
             for r in new_routes:
                 full = self._to_navigable(r, base_state)
-                if full and self.store.canonical_url(full) not in seen_targets:
+                if full and self.store.crawl_key(full) not in seen_targets:
                     queue.append((full, depth + 1))
 
     async def _visit_base(self, url: str) -> None:
@@ -168,7 +168,7 @@ class SpaNavigator:
             for form in parse_forms(raw, action_base=self.page.url):
                 stored = self.store.add_form(form)
                 if self.on_form is not None:
-                    await self.on_form(stored)
+                    await self.on_form(stored, base_state)
                     if not await self._at_base(base_state):
                         await self._restore(base_state)
 
@@ -187,7 +187,7 @@ class SpaNavigator:
                 interaction_key = (
                     selector
                     if btn.get("global_control")
-                    else f"{self.store.canonical_url(base_state)}::{selector}"
+                    else f"{self.store.crawl_key(base_state)}::{selector}"
                 )
                 if interaction_key in self._clicked_interactions:
                     continue

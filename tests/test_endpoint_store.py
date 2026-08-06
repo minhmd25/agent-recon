@@ -40,6 +40,27 @@ def test_operation_names_merge_and_export():
     ]
 
 
+def test_weak_bodyless_observation_merges_into_richer_signature():
+    for weak_first in (True, False):
+        s = EndpointStore()
+        observations = [
+            {},
+            {
+                "param_names": ("operationName", "query"),
+                "operation_names": ("ListUsers",),
+            },
+        ]
+        if not weak_first:
+            observations.reverse()
+        for kwargs in observations:
+            s.add_api("POST", "https://x.io/graphql", **kwargs)
+
+        assert len(s.api_endpoints) == 1
+        endpoint = s.api_endpoints[0]
+        assert endpoint.param_names == ("operationName", "query")
+        assert endpoint.operation_names == {"ListUsers"}
+
+
 def test_source_keeps_strongest_evidence():
     # js_bundle first, then network -> must end up "network" (strongest).
     s = EndpointStore()
@@ -60,6 +81,24 @@ def test_query_param_presence_keeps_distinct():
     s.add_api("GET", "https://x.io/search?q=a")
     s.add_api("GET", "https://x.io/search?q=b")  # same key -> dedup
     assert len(s.api_endpoints) == 1
+
+
+def test_crawl_key_keeps_query_values_and_non_slash_hash_routes():
+    s = EndpointStore()
+
+    assert s.canonical_url("https://x.io/admin?tab=users") == s.canonical_url(
+        "https://x.io/admin?tab=roles"
+    )
+    assert s.canonical_url("https://x.io/app#dashboard") == s.canonical_url(
+        "https://x.io/app#users"
+    )
+    assert s.crawl_key("https://x.io/admin?tab=users") != s.crawl_key(
+        "https://x.io/admin?tab=roles"
+    )
+    assert s.crawl_key("https://x.io/app#dashboard") != s.crawl_key(
+        "https://x.io/app#users"
+    )
+    assert s.crawl_key("https://x.io/app#!users").endswith("#!users")
 
 
 def test_slug_trap_collapses_after_threshold():
@@ -98,6 +137,30 @@ def test_form_dedup():
     s.add_form(f1)
     s.add_form(f2)
     assert len(s.forms) == 1
+
+
+def test_empty_form_actions_resolve_per_route_before_dedup():
+    from recon_agent.browser.dom_extract import parse_forms
+
+    raw = {
+        "forms": [
+            {
+                "action": "",
+                "method": "post",
+                "selector": "#search",
+                "fields": [{"name": "q", "type": "text"}],
+            }
+        ]
+    }
+    users_form = parse_forms(raw, action_base="https://x.io/users#tab")[0]
+    orders_form = parse_forms(raw, action_base="https://x.io/orders")[0]
+    s = EndpointStore()
+    s.add_form(users_form)
+    s.add_form(orders_form)
+
+    assert users_form.action == "https://x.io/users"
+    assert orders_form.action == "https://x.io/orders"
+    assert len(s.forms) == 2
 
 
 def test_export_is_json_safe():

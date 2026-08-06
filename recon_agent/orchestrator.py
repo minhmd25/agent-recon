@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 from hashlib import sha256
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from .agent.auth_classifier import classify_auth
 from .agent.classifier import classify_endpoints
@@ -85,6 +85,7 @@ class ReconOrchestrator:
         self.authenticated = False
         self._scanned_script_urls: set[str] = set()
         self._scanned_inline_hashes: set[str] = set()
+        self._handled_form_submissions: set[str] = set()
         self._discovered_seeds: list[str] = []
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
@@ -119,11 +120,17 @@ class ReconOrchestrator:
     async def _phase0_boot(self) -> None:
         log.info("phase 0: boot — launching browser (headless=%s)", self.config.headless)
         await self.engine.start()
+        await self._load_robots_rules()
         # Authenticate before anything else so the whole crawl is logged-in.
         if self.config.auth.enabled:
             log.info("phase 0: authenticating as %s", self.config.auth.username)
             try:
-                self.authenticated = await perform_login(self.engine, self.config.auth)
+                login_url = self.config.auth.login_url or self.config.target_url
+                if not self.scope.allowed_by_robots(login_url):
+                    log.warning("phase 0: login blocked by robots.txt: %s", login_url)
+                    self.authenticated = False
+                else:
+                    self.authenticated = await perform_login(self.engine, self.config.auth)
                 if self.authenticated:
                     # Remember the landing page so Phase 2 explores it too.
                     landing = self.engine.page.url
@@ -145,18 +152,39 @@ class ReconOrchestrator:
         if self.config.safety.require_auth and not self.authenticated:
             raise RuntimeError("authentication is required but login was not confirmed")
 
+    async def _load_robots_rules(self) -> None:
+        """Load robots policy for every explicitly configured target origin."""
+        if not self.config.scope.respect_robots:
+            return
+
+        target = urlsplit(self.config.target_url)
+        origins: list[str] = [f"{target.scheme}://{target.netloc}"]
+        if self.config.auth.login_url:
+            login = urlsplit(self.config.auth.login_url)
+            if login.scheme and login.netloc:
+                origins.append(f"{login.scheme}://{login.netloc}")
+        for host in self.config.scope.hosts:
+            value = str(host).strip()
+            if not value:
+                continue
+            parsed = urlsplit(value if "://" in value else f"{target.scheme}://{value}")
+            if parsed.scheme and parsed.netloc:
+                origins.append(f"{parsed.scheme}://{parsed.netloc}")
+
+        for origin in dict.fromkeys(origins):
+            robots_url = urljoin(origin + "/", "robots.txt")
+            robots = await self.engine.fetch_text(robots_url)
+            self.scope.set_robots(robots or "", origin=origin)
+            log.debug("robots loaded for %s (%s)", origin, "found" if robots else "empty")
+
     # --- Phase 1: passive ----------------------------------------------------
 
     async def _phase1_passive(self) -> None:
         log.info("phase 1: passive recon at %s", self.config.target_url)
+        if not self.scope.allowed_by_robots(self.config.target_url):
+            log.warning("phase 1: target blocked by robots.txt: %s", self.config.target_url)
+            return
         await self.engine.goto(self.config.target_url)
-
-        # robots (only enforced if respect_robots; always fetched for record)
-        robots = await self.engine.fetch_text(
-            urljoin(self.config.target_url, "/robots.txt")
-        )
-        if robots:
-            self.scope.set_robots(robots)
 
         # Probe common discovery documents, but only record responses whose
         # content validates. Many SPAs return their index HTML with 200 for every
@@ -267,14 +295,21 @@ class ReconOrchestrator:
         # The context collector also sees lazy/dynamic chunks loaded after the
         # initial document. Preserve discovery order while removing duplicates.
         observed_scripts = list(dict.fromkeys([*scripts, *self.engine.collector.script_urls]))
-        for src in observed_scripts[:_MAX_SCRIPT_URLS]:
+        new_script_count = 0
+        for src in observed_scripts:
             if src in self._scanned_script_urls:
                 continue
             if not self.scope.in_scope(src):
                 continue
+            if new_script_count >= _MAX_SCRIPT_URLS:
+                break
+            new_script_count += 1
+            # An unreachable script should not consume the same budget again on
+            # every pass; this marks attempted URLs, while the per-pass counter
+            # still allows newly-observed lazy chunks through.
+            self._scanned_script_urls.add(src)
             text = await self.engine.fetch_text(src)
             if text:
-                self._scanned_script_urls.add(src)
                 bundle_texts.append(text[:_MAX_BUNDLE_CHARS])
         log.debug("phase 1: scanning %d JS bundle(s) for endpoints", len(bundle_texts))
 
@@ -328,12 +363,19 @@ class ReconOrchestrator:
                  len(self.store.api_endpoints), len(self.store.routes),
                  len(self.store.forms))
 
-    async def _handle_form(self, form) -> None:
+    async def _handle_form(self, form, route_url: str | None = None) -> None:
         """Phase-3 hook fired during crawl: decide + (maybe) submit a form."""
-        # EndpointStore de-duplicates structurally identical forms across routes.
-        # Once one was submitted, repeating it adds side effects but no coverage.
-        if form.submitted or form.skip_reason:
+        # Metadata dedup is global, but a form is an action in a particular UI
+        # state. The same selector/action can legitimately trigger different
+        # behavior on different routes, so submission dedup includes crawl state.
+        route_key = self.store.crawl_key(route_url or self.engine.page.url)
+        form_identity = (
+            f"{form.ui_selector}::{form.key()}" if form.ui_selector else form.key()
+        )
+        submission_key = f"{route_key}::{form_identity}"
+        if submission_key in self._handled_form_submissions:
             return
+        self._handled_form_submissions.add(submission_key)
         form.side_effect = classify_side_effect(form)
 
         # safe-mode: only submit idempotent forms
@@ -379,31 +421,102 @@ class ReconOrchestrator:
         page = self.engine.page
         await self.rate.acquire()
         try:
-            # locate the form by selector if available, else by index
+            form_element = (
+                await page.query_selector(form.ui_selector) if form.ui_selector else None
+            )
+
+            async def find_control(selector: str):
+                if form_element is not None:
+                    return await form_element.query_selector(selector)
+                return await page.query_selector(selector)
+
+            # Use control-specific Playwright operations. fill() is invalid for
+            # checkbox/radio/select/file inputs and silently skipping those can
+            # leave required forms unsubmitted.
             for name, value in values.items():
-                sel = f'{form.ui_selector} [name="{name}"]' if form.ui_selector else f'[name="{name}"]'
+                escaped_name = str(name).replace("\\", "\\\\").replace('"', '\\"')
+                selector = f'[name="{escaped_name}"]'
                 try:
-                    el = await page.query_selector(sel)
-                    if el:
-                        await el.fill(str(value))
+                    field = next(
+                        (item for item in form.fields if item.get("name") == name), {}
+                    )
+                    field_type = str(field.get("type", "")).lower()
+                    tag = str(field.get("tag", "")).lower()
+
+                    if field_type == "radio":
+                        escaped_value = str(value).replace("\\", "\\\\").replace('"', '\\"')
+                        el = await find_control(selector + f'[value="{escaped_value}"]')
+                        if el is None:
+                            el = await find_control(selector)
+                        if el:
+                            await el.check()
+                    elif field_type == "checkbox":
+                        el = await find_control(selector)
+                        if el:
+                            checked = str(value).strip().lower() not in {
+                                "", "0", "false", "off", "no", "none",
+                            }
+                            if checked:
+                                await el.check()
+                            else:
+                                await el.uncheck()
+                    elif tag == "select" or field_type == "select":
+                        el = await find_control(selector)
+                        if el:
+                            await el.select_option(str(value))
+                    elif field_type == "file":
+                        el = await find_control(selector)
+                        if el:
+                            await el.set_input_files(
+                                {
+                                    "name": "recon-upload.txt",
+                                    "mimeType": "text/plain",
+                                    "buffer": b"authorized recon test upload\n",
+                                }
+                            )
+                    else:
+                        el = await find_control(selector)
+                        if el:
+                            await el.fill(str(value))
                 except Exception:
                     continue
-            # submit
-            submit_sel = (
-                f'{form.ui_selector} [type="submit"]'
-                if form.ui_selector
-                else '[type="submit"]'
-            )
-            btn = await page.query_selector(submit_sel)
-            if btn:
-                await btn.click(timeout=3000)
+
+            observed_requests: list[str] = []
+
+            def record_request(request) -> None:
+                observed_requests.append(request.url)
+
+            page.on("request", record_request)
+            try:
+                btn = await find_control(
+                    'button:not([type]), button[type="submit"], '
+                    'input[type="submit"], input[type="image"]'
+                )
+                if btn:
+                    await btn.click(timeout=3000)
+                else:
+                    await page.keyboard.press("Enter")
+                await self.engine.wait_settled()
+            finally:
+                page.remove_listener("request", record_request)
+
+            if observed_requests:
+                form.submitted = True
+                form.skip_reason = None
+                self.store.log_action(
+                    ActionLog(kind="submit", target=form.key(), detail=form.action)
+                )
             else:
-                await page.keyboard.press("Enter")
-            await self.engine.wait_settled()
-            form.submitted = True
-            self.store.log_action(
-                ActionLog(kind="submit", target=form.key(), detail=form.action)
-            )
+                form.skip_reason = "submit produced no network request"
+                self.store.log_action(
+                    ActionLog(
+                        kind="submit",
+                        target=form.key(),
+                        detail=form.action,
+                        performed=False,
+                        reason=form.skip_reason,
+                    )
+                )
         except Exception as exc:
             form.skip_reason = f"submit error: {type(exc).__name__}"
             self.store.log_action(

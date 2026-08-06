@@ -46,7 +46,7 @@ class PlaywrightEngine:
 
         # Context-level routing also covers popups/new tabs. The robots rules are
         # loaded later but ScopeGuard is consulted dynamically on every request.
-        if self.config.scope.enabled:
+        if self.config.scope.enabled or self.config.scope.respect_robots:
             await self._context.route("**/*", self._scope_route)
 
         self.page = await self._context.new_page()

@@ -15,6 +15,14 @@ function render(route) {
         query: "query DashboardSummary { dashboard { total } }"
       })
     });
+    fetch("/graphql", {
+      method: "POST",
+      headers: {"content-type": "application/json"},
+      body: JSON.stringify({
+        operationName: "RecentActivity",
+        query: "query RecentActivity { activity { id } }"
+      })
+    });
     const events = new EventSource("/api/events");
     events.onerror = () => events.close();
     const xhr = new XMLHttpRequest();
@@ -36,6 +44,15 @@ function render(route) {
       '<input name="email" type="email" required />' +
       '<input name="role" />' +
       '<button type="submit">Invite</button></form>';
+    app.innerHTML +=
+      '<form id="preferences" action="/api/v1/users/preferences" method="post">' +
+      '<input name="active" type="checkbox" required />' +
+      '<select name="access" required><option value="">Choose</option>' +
+      '<option value="reader">Reader</option></select>' +
+      '<input name="tier" type="radio" value="free" required />' +
+      '<input name="tier" type="radio" value="pro" />' +
+      '<input name="attachment" type="file" required />' +
+      '<button type="submit">Save preferences</button></form>';
     app.innerHTML += '<button id="route-action">Route Action</button>';
     document.getElementById("route-action").addEventListener("click", () => {
       fetch("/api/route/users");
