@@ -89,7 +89,9 @@ DOM_EXTRACT_JS = r"""
         style.visibility === "hidden" ||
         style.visibility === "collapse" ||
         Number(style.opacity || "1") === 0 ||
-        style.pointerEvents === "none"
+        // A descendant may explicitly restore pointer-events:auto under a
+        // pointer-events:none overlay wrapper (a common dialog pattern).
+        (node === el && style.pointerEvents === "none")
       ) return false;
       node = node.parentElement;
     }
@@ -97,17 +99,43 @@ DOM_EXTRACT_JS = r"""
     return el.getClientRects().length > 0 && rect.width > 0 && rect.height > 0;
   };
 
+  const isPointerReachable = (el) => {
+    const rect = el.getBoundingClientRect();
+    const points = [
+      [rect.left + rect.width / 2, rect.top + rect.height / 2],
+      [rect.left + rect.width * 0.25, rect.top + rect.height * 0.25],
+      [rect.left + rect.width * 0.75, rect.top + rect.height * 0.75],
+    ].filter(([x, y]) => (
+      x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight
+    ));
+    // Playwright scrolls offscreen elements into view before clicking. There is
+    // no meaningful current hit-test point until that scroll has happened.
+    if (!points.length) return true;
+    return points.some(([x, y]) => {
+      const hit = document.elementFromPoint(x, y);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    });
+  };
+
   const isEnabled = (el) => {
     if (!el || !isVisible(el)) return false;
     if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") return false;
     if (el.closest("[inert], [aria-hidden='true']")) return false;
-    return true;
+    // DOM visibility is not enough: drawers, backdrops, and nested overlays can
+    // intercept pointer events without changing the covered control's ARIA or
+    // CSS visibility. Match what a real Playwright click can actually reach.
+    return isPointerReachable(el);
   };
 
   const zIndexOf = (el) => {
     const value = Number.parseInt(window.getComputedStyle(el).zIndex, 10);
     return Number.isFinite(value) ? value : 0;
   };
+
+  // Z-index alone is insufficient when a browser top-layer element (popover,
+  // modal dialog) covers a numerically higher-z surface. Prefer the candidate
+  // that actually wins hit testing at one of its interior points.
+  const isExposed = (el) => isPointerReachable(el);
 
   const viewportArea = Math.max(1, window.innerWidth * window.innerHeight);
   const centered = (rect) => {
@@ -120,7 +148,9 @@ DOM_EXTRACT_JS = r"""
   // centered surface occupying a meaningful portion of the viewport and
   // containing an interactive control. This also covers custom modal systems.
   const semanticModals = Array.prototype.filter.call(
-    document.querySelectorAll("dialog[open], [aria-modal='true']"),
+    // Some component libraries expose role=dialog while explicitly setting
+    // aria-modal=false and rely on a separate backdrop for modality.
+    document.querySelectorAll("dialog[open], [role='dialog'], [aria-modal='true']"),
     isVisible
   );
   const directVisualModals = semanticModals.length ? [] : Array.prototype.filter.call(
@@ -170,6 +200,8 @@ DOM_EXTRACT_JS = r"""
   const usingSemanticModal = semanticModals.length > 0;
   const modalCandidates = usingSemanticModal ? semanticModals : visualModals;
   const activeModal = modalCandidates.sort((a, b) => {
+    const exposureDiff = Number(isExposed(a)) - Number(isExposed(b));
+    if (exposureDiff) return exposureDiff;
     const zDiff = zIndexOf(a) - zIndexOf(b);
     if (zDiff) return zDiff;
     return (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1;

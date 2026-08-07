@@ -17,11 +17,13 @@ async def test_extract_interactions_scopes_semantic_and_visual_modals():
                 <button id="background">Background</button>
                 <button id="hidden" style="display:none">Hidden</button>
                 <button id="disabled" disabled>Disabled</button>
-                <section id="offer" role="dialog" aria-modal="true"
-                         style="position:fixed;z-index:50;inset:20%;background:white">
-                  <button id="close" data-close>×</button>
-                  <button id="cta">Continue</button>
-                </section>
+                <div style="pointer-events:none">
+                  <section id="offer" role="dialog" aria-modal="false"
+                           style="pointer-events:auto;position:fixed;z-index:50;inset:20%;background:white">
+                    <button id="close" data-close>×</button>
+                    <button id="cta">Continue</button>
+                  </section>
+                </div>
                 """
             )
             raw = await extract_interactions(page)
@@ -35,6 +37,30 @@ async def test_extract_interactions_scopes_semantic_and_visual_modals():
             assert buttons["#background"]["in_active_modal"] is False
             assert buttons["#hidden"]["visible"] is False
             assert buttons["#disabled"]["enabled"] is False
+
+            # Browser top-layer elements outrank ordinary z-index stacking.
+            # Hit testing must select the dialog the user can actually reach.
+            await page.set_content(
+                """
+                <section id="high-z" role="dialog"
+                         style="position:fixed;z-index:9999;inset:20%;background:white">
+                  <button id="covered">Covered</button>
+                </section>
+                <div id="top-layer" popover="manual"
+                     style="position:fixed;inset:0;margin:0;width:100%;height:100%">
+                  <section id="top-dialog" role="dialog"
+                           style="position:absolute;inset:25%;background:white">
+                    <button id="reachable">Reachable</button>
+                  </section>
+                </div>
+                <script>document.getElementById('top-layer').showPopover()</script>
+                """
+            )
+            raw = await extract_interactions(page)
+            assert raw["active_modal"]["selector"] == "#top-dialog"
+            buttons = {item["selector"]: item for item in raw["buttons"]}
+            assert buttons["#covered"]["enabled"] is False
+            assert buttons["#reachable"]["enabled"] is True
 
             # Custom UI libraries often expose no dialog ARIA role: a fixed
             # backdrop plus centered child surface must still be recognized.

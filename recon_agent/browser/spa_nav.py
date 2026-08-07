@@ -791,8 +791,7 @@ class SpaNavigator:
         signature = str(modal.get("signature") or modal.get("selector") or "modal")
         return f"{self.store.crawl_key(base_state)}::{signature}"
 
-    @staticmethod
-    def _link_candidate(link: dict) -> str | None:
+    def _link_candidate(self, link: dict) -> str | None:
         """Return a navigable link state, excluding ordinary document anchors.
 
         Plain ``#name`` links are ambiguous: they may be old-style SPA routes or
@@ -806,7 +805,27 @@ class SpaNavigator:
         if link.get("is_cross_document_anchor") and link.get("document_href"):
             return str(link["document_href"])
         href = link.get("href")
-        return str(href) if href else None
+        if not href:
+            return None
+
+        href = str(href)
+        attrs = link.get("attrs") or {}
+        explicit_href = attrs.get("href")
+        router_href = attrs.get("router-link") or attrs.get("routerlink")
+        # Router directives on non-anchor controls often have no rendered href.
+        # In a hash-routed application an absolute directive such as `/search`
+        # denotes `#/search`, not the server document `/search`. Learn that mode
+        # from the current/configured URL instead of naming framework routes.
+        if not explicit_href and router_href == href and href.startswith("/"):
+            current_url = str(getattr(self.page, "url", "") or "")
+            current_fragment = urlparse(current_url).fragment
+            configured_fragment = urlparse(self.config.target_url).fragment
+            router_fragment = current_fragment or configured_fragment
+            if router_fragment.startswith("!"):
+                return "#!" + href
+            if router_fragment.startswith("/"):
+                return "#" + href
+        return href
 
     async def _reveal_lazy_content(self) -> None:
         """Perform a bounded bottom scroll to trigger common lazy-load handlers."""
@@ -882,7 +901,14 @@ class SpaNavigator:
             await self.page.keyboard.press("Escape")
             await self.page.wait_for_timeout(50)
             current = await extract_interactions(self.page)
-            dismissed = not current.get("active_modal")
+            current_modal = current.get("active_modal")
+            # Closing one stacked dialog may immediately expose another. Compare
+            # modal identity instead of requiring the page to have no modal at
+            # all; otherwise controls from the just-closed surface go stale.
+            dismissed = (
+                not current_modal
+                or self._modal_state_key(current_modal, base_state) != signature
+            )
             self.store.log_action(
                 ActionLog(
                     kind="dismiss",

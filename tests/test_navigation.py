@@ -467,6 +467,58 @@ def test_content_anchors_are_skipped_but_plain_hash_routes_are_kept():
     assert nav._link_candidate({"href": "#!users"}) == "#!users"
 
 
+def test_router_directive_on_button_inherits_observed_hash_routing_mode():
+    nav = _navigator()
+    nav.engine.page = SimpleNamespace(url="https://example.test/app/#/catalog")
+
+    assert nav._link_candidate(
+        {
+            "href": "/basket",
+            "attrs": {"routerlink": "/basket"},
+        }
+    ) == "#/basket"
+    # An explicit rendered href remains authoritative.
+    assert nav._link_candidate(
+        {
+            "href": "/server-page",
+            "attrs": {"href": "/server-page", "routerlink": "/client-page"},
+        }
+    ) == "/server-page"
+
+
+@pytest.mark.asyncio
+async def test_escape_dismissal_accepts_a_newly_exposed_stacked_modal(monkeypatch):
+    nav = _navigator()
+
+    class _Keyboard:
+        async def press(self, key):
+            assert key == "Escape"
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        async def wait_for_timeout(self, milliseconds):
+            assert milliseconds == 50
+
+    nav.engine.page = _Page()
+
+    async def stacked_modal(_page):
+        return {"active_modal": {"selector": "#under", "signature": "under"}}
+
+    monkeypatch.setattr(
+        "recon_agent.browser.spa_nav.extract_interactions",
+        stacked_modal,
+    )
+
+    dismissed = await nav._dismiss_modal_with_escape(
+        {"selector": "#top", "signature": "top"},
+        "https://example.test/app/#/catalog",
+    )
+
+    assert dismissed is True
+    assert nav.store.actions[-1].performed is True
+
+
 def test_active_modal_scopes_buttons_and_prioritizes_close_control():
     nav = _navigator()
     raw = {

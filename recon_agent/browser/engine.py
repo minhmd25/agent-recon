@@ -29,6 +29,7 @@ class PlaywrightEngine:
         self._browser = None
         self._context = None
         self.page = None
+        self._last_safe_url: str | None = None
         self.collector = NetworkCollector(
             store,
             scope,
@@ -85,20 +86,100 @@ class PlaywrightEngine:
             return False
 
     async def _scope_route(self, route) -> None:
-        url = route.request.url
-        if self.scope.in_scope(url) and self.scope.allowed_by_robots(url):
-            await route.continue_()
-        else:
+        """Fail closed for out-of-scope traffic, including document redirects.
+
+        Playwright does not necessarily invoke a route handler again for the
+        destination of a server-side redirect. Merely checking ``request.url``
+        can therefore allow an in-scope URL such as ``/redirect?to=...`` to load
+        a third-party document. Fetch top-level document responses without
+        following redirects, inspect ``Location``, then let the browser consume
+        the response only when the next hop is allowed.
+        """
+        request = route.request
+        url = request.url
+        allowed = self.scope.in_scope(url) and self.scope.allowed_by_robots(url)
+        if not allowed:
+            await self._abort_route(route)
+            return
+
+        if request.is_navigation_request() and request.resource_type == "document":
             try:
-                await route.abort()
+                response = await route.fetch(max_redirects=0)
             except Exception:
-                await route.continue_()
+                # A failed policy preflight is not a reason to bypass policy.
+                await self._abort_route(route)
+                return
+
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location")
+                if location:
+                    destination = urljoin(url, location)
+                    if (
+                        not self.scope.in_scope(destination)
+                        or not self.scope.allowed_by_robots(destination)
+                    ):
+                        await self._abort_route(route)
+                        return
+            try:
+                await route.fulfill(response=response)
+            except Exception:
+                await self._abort_route(route)
+            return
+
+        try:
+            await route.continue_()
+        except Exception:
+            # A route can already be cancelled/handled during page teardown.
+            # Never turn that race into a fail-open request.
+            return
+
+    @staticmethod
+    async def _abort_route(route) -> None:
+        try:
+            await route.abort()
+        except Exception:
+            # Already-handled routes need no fallback. In particular, calling
+            # continue_() here would make a scope failure fail open.
+            pass
 
     async def goto(self, url: str):
         """Navigate and wait for the network to settle."""
-        await self.page.goto(url, wait_until="domcontentloaded")
+        if not self.scope.in_scope(url) or not self.scope.allowed_by_robots(url):
+            raise RuntimeError(f"navigation target is outside scope: {url}")
+        try:
+            await self.page.goto(url, wait_until="domcontentloaded")
+        except Exception:
+            # An aborted redirect can leave Chromium in a transient navigation
+            # teardown even when page.url still shows the previous URL. Restore
+            # the last settled in-scope state before the crawler consumes its
+            # next queued hash route.
+            await self._recover_last_safe_page()
+            raise
         await self.wait_settled()
+        final_url = self.page.url
+        if (
+            not self.scope.in_scope(final_url)
+            or not self.scope.allowed_by_robots(final_url)
+        ):
+            await self._recover_last_safe_page()
+            raise RuntimeError(f"navigation escaped scope: {final_url}")
+        self._last_safe_url = final_url
         return self.page
+
+    async def _recover_last_safe_page(self) -> None:
+        safe_url = self._last_safe_url
+        if not safe_url or self.page is None or self.page.is_closed():
+            return
+        for _ in range(2):
+            try:
+                # Let Chromium finish replacing the failed navigation's
+                # execution context before starting the recovery navigation.
+                await self.page.wait_for_timeout(100)
+                await self.page.goto(safe_url, wait_until="domcontentloaded")
+                await self.wait_settled()
+                return
+            except Exception:
+                continue
 
     async def wait_settled(self) -> None:
         try:
