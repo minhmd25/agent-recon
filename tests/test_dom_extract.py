@@ -19,7 +19,7 @@ async def test_extract_interactions_scopes_semantic_and_visual_modals():
                 <button id="disabled" disabled>Disabled</button>
                 <section id="offer" role="dialog" aria-modal="true"
                          style="position:fixed;z-index:50;inset:20%;background:white">
-                  <button id="close" aria-label="Close">×</button>
+                  <button id="close" data-close>×</button>
                   <button id="cta">Continue</button>
                 </section>
                 """
@@ -58,15 +58,17 @@ async def test_extract_interactions_scopes_semantic_and_visual_modals():
             await page.set_content(
                 """
                 <dialog open aria-modal="true">
-                  <h2>Sign in to continue</h2>
-                  <button id="google">Google</button>
+                  <form><input type="password"><button id="credential">続行</button></form>
                 </dialog>
+                <button id="tab" role="tab">概要</button>
                 <footer><button id="language">English</button></footer>
                 """
             )
             raw = await extract_interactions(page)
             buttons = {item["selector"]: item for item in raw["buttons"]}
-            assert buttons["#google"]["is_auth_action"] is True
+            assert buttons["#credential"]["is_auth_action"] is True
+            assert buttons["#tab"]["is_navigation_control"] is True
             assert buttons["#language"]["global_control"] is True
+            assert raw["auth_surface"] is True
         finally:
             await browser.close()

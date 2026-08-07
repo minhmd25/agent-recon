@@ -104,17 +104,20 @@ async def test_replace_state_document_anchor_is_not_recorded_as_spa_route():
 def test_collector_tracks_challenges_and_endpoint_sequence():
     store = EndpointStore()
     collector = NetworkCollector(
-        store, ScopeGuard(ScopeConfig(hosts=["example.test"]))
+        store,
+        ScopeGuard(ScopeConfig(hosts=["example.test"])),
+        challenge_url_patterns=[r"/opaque-gate/"],
+        challenge_status_codes={799},
     )
     marker = collector.mark()
     collector._on_request(_Request("https://example.test/api/one", method="GET"))
     assert collector.keys_since(marker) == [store.api_endpoints[0].key()]
 
     response = SimpleNamespace(
-        url="https://example.test/.well-known/vercel/security/request-challenge",
-        status=708,
+        url="https://example.test/opaque-gate/token",
+        status=503,
         request=_Request(
-            "https://example.test/.well-known/vercel/security/request-challenge",
+            "https://example.test/opaque-gate/token",
             resource_type="document",
             method="GET",
         ),
@@ -122,3 +125,27 @@ def test_collector_tracks_challenges_and_endpoint_sequence():
     collector._on_response(response)
     assert collector.challenge_detected is True
     assert collector.consecutive_blocked_documents == 1
+
+
+def test_nonstandard_challenge_status_requires_policy():
+    response = SimpleNamespace(
+        url="https://example.test/opaque",
+        status=799,
+        request=_Request(
+            "https://example.test/opaque", resource_type="document", method="GET"
+        ),
+    )
+    plain = NetworkCollector(
+        EndpointStore(), ScopeGuard(ScopeConfig(hosts=["example.test"]))
+    )
+    configured = NetworkCollector(
+        EndpointStore(),
+        ScopeGuard(ScopeConfig(hosts=["example.test"])),
+        challenge_status_codes={799},
+    )
+
+    plain._on_response(response)
+    configured._on_response(response)
+
+    assert plain.challenge_detected is False
+    assert configured.challenge_detected is True

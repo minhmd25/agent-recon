@@ -1,17 +1,17 @@
 """Configuration — the single source of truth for every toggle.
 
-Experimental mode (plan §0): the tool runs FULL-feature by default. Every safety
-guard is opt-in via a flag here. Two guards stay on because they protect the tool
-itself, not for ethics:
-  - logout guard (clicking logout kills the auth session mid-crawl)
-  - scope (host-only; stops the crawl leaking onto real third-party domains)
-  - crawl budget (the only thing that makes the crawl *converge*)
+Experimental mode (plan §0): the tool runs FULL-feature by default. Scope and
+crawl budgets stay enabled because they keep discovery bounded. Safe mode uses
+DOM semantics by default; application-specific allow/deny vocabulary belongs in
+``PolicyConfig``.
 
 Loaded from a YAML file and/or overridden by CLI flags. Uses pydantic so bad
 config fails loudly and early.
 """
 
 from __future__ import annotations
+
+import re
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -27,13 +27,57 @@ class ScopeConfig(BaseModel):
 
 
 class SafetyConfig(BaseModel):
-    """Guardrails — all default OFF except the tool-protecting ones."""
+    """Guardrails based on interaction semantics, not application copy."""
 
-    safe_mode: bool = False           # master switch: turns the full deny-list on
-    # Logout guard is ALWAYS on regardless of safe_mode (see guards.py).
+    safe_mode: bool = False
+    # In safe mode, controls with no non-mutating DOM semantics are observed but
+    # not clicked unless a policy allow-pattern opts them in.
+    click_unclassified_controls: bool = False
     rate_limit_rps: float | None = None   # None => no throttle (experimental)
     submit_mutating_forms: bool = True    # aggressive default; safe_mode flips it
     require_auth: bool = False        # gate the run behind an explicit ack
+
+
+class PolicyConfig(BaseModel):
+    """Optional target/user policy kept outside the vocabulary-free core."""
+
+    interaction_allow_patterns: list[str] = Field(default_factory=list)
+    interaction_deny_patterns: list[str] = Field(default_factory=list)
+    interaction_always_deny_patterns: list[str] = Field(default_factory=list)
+    passive_probe_paths: list[str] = Field(default_factory=list)
+    ignored_crawl_query_params: list[str] = Field(default_factory=list)
+    navigation_query_params: list[str] = Field(default_factory=list)
+    challenge_url_patterns: list[str] = Field(default_factory=list)
+    challenge_status_codes: set[int] = Field(default_factory=set)
+
+    @field_validator(
+        "interaction_allow_patterns",
+        "interaction_deny_patterns",
+        "interaction_always_deny_patterns",
+        "challenge_url_patterns",
+    )
+    @classmethod
+    def _valid_regex_patterns(cls, values: list[str]) -> list[str]:
+        for value in values:
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"invalid regex pattern {value!r}: {exc}") from exc
+        return values
+
+    @field_validator("challenge_status_codes")
+    @classmethod
+    def _valid_status_codes(cls, values: set[int]) -> set[int]:
+        if any(value < 100 or value > 999 for value in values):
+            raise ValueError("challenge status codes must be between 100 and 999")
+        return values
+
+    @field_validator("passive_probe_paths")
+    @classmethod
+    def _valid_probe_paths(cls, values: list[str]) -> list[str]:
+        if any(not value.startswith("/") for value in values):
+            raise ValueError("passive probe paths must start with '/'")
+        return values
 
 
 class AuthConfig(BaseModel):
@@ -74,16 +118,24 @@ class BudgetConfig(BaseModel):
     # wall-clock time spent exploring one page, even when every click succeeds.
     max_consecutive_no_discovery_interactions: int = 5
     max_interaction_seconds_per_page: float = 20.0
-    # Sitemap URLs are passive hints, not a second crawl budget. Keep them from
+    # Discovery-document URLs are passive hints, not a second crawl budget. Keep them from
     # starving routes discovered from the live application and sample repeated
-    # URL families (for example /models/<slug>/providers) instead of visiting
+    # URL families (for example /catalog/<value>/details) instead of visiting
     # every member.
     max_sitemap_urls: int = 60
     max_sitemap_urls_per_template: int = 2
     # Apply the same family quota to links/routes discovered dynamically. This
-    # retains representative coverage without crawling hundreds of equivalent
-    # product/detail siblings.
+    # only activates after representative pages have equivalent UI-state
+    # fingerprints; URL text alone never proves two states are interchangeable.
     max_pages_per_url_template: int = 5
+    min_state_samples_per_family: int = Field(default=3, ge=2)
+    state_similarity_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    # Require a dominant cluster, while tolerating a bounded amount of runtime
+    # noise from partial loads, experiments, or incidental popups.
+    state_consensus_ratio: float = Field(default=0.75, gt=0.5, le=1.0)
+    # Periodically probe a pruned family so a late structural outlier can reopen
+    # it. Zero disables probes.
+    family_probe_interval: int = Field(default=25, ge=0)
     # Once this many sibling pages hit the interaction-failure ceiling, later
     # pages in that family are harvested passively but not clicked.
     max_failed_pages_per_template: int = 2
@@ -95,8 +147,13 @@ class BudgetConfig(BaseModel):
     # A page budget alone is not a runtime budget: rich SPAs can spend a minute
     # clicking controls on one route. Zero disables this wall-clock ceiling.
     max_crawl_seconds: float = 600.0
+    # Each JS discovery pass has its own wall-clock cap. Individual bundle
+    # requests are also bounded so a dead CDN cannot delay report generation.
+    max_js_scan_seconds: float = Field(default=30.0, ge=0)
+    max_js_fetch_seconds: float = Field(default=5.0, ge=0)
     # Beyond this many distinct sibling values at one path position, treat the
-    # segment as a parameter (collapse to {slug}) — kills calendar/faceted traps.
+    # segment as a parameter candidate. UI-state consensus is still required
+    # before the browser queue prunes siblings.
     max_distinct_per_segment: int = 12
     max_llm_calls: int = 200
     max_llm_tokens: int = 500_000
@@ -134,6 +191,7 @@ class ReconConfig(BaseModel):
     target_url: str
     scope: ScopeConfig = Field(default_factory=ScopeConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
+    policy: PolicyConfig = Field(default_factory=PolicyConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)

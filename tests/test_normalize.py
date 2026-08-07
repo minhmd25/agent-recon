@@ -74,14 +74,20 @@ class TestTemplatePath:
                for s in ("a-b", "c-d", "e-f")}
         assert out == {"/posts/{slug}"}
 
-    def test_api_resource_names_are_not_collapsed_as_slugs(self):
-        assert template_path("/api/events", sibling_counts={2: 50}) == "/api/events"
+    def test_structural_namespace_is_protected_without_route_vocabulary(self):
         assert template_path(
-            "/api/v1/notifications", sibling_counts={3: 50}
-        ) == "/api/v1/notifications"
+            "/protocol/events",
+            sibling_counts={2: 50},
+            protected_positions={2},
+        ) == "/protocol/events"
         assert template_path(
-            "/api/posts/hello-world", sibling_counts={3: 50}
-        ) == "/api/posts/{slug}"
+            "/x/y/notifications",
+            sibling_counts={3: 50},
+            protected_positions={3},
+        ) == "/x/y/notifications"
+        assert template_path(
+            "/x/posts/hello-world", sibling_counts={3: 50}
+        ) == "/x/posts/{slug}"
 
 
 class TestNormalizeUrl:
@@ -115,14 +121,14 @@ class TestNormalizeUrl:
         roles = normalize_url("https://x.io/admin?tab=roles")
         assert users != roles
 
-    def test_tracking_query_values_do_not_create_distinct_crawl_states(self):
+    def test_configured_query_params_do_not_create_distinct_crawl_states(self):
         first = normalize_url(
             "https://x.io/pricing?source=nav&from=%2Fmodels&plan=pro",
-            drop_tracking_params=True,
+            drop_query_params={"source", "from"},
         )
         second = normalize_url(
             "https://x.io/pricing?source=footer&from=%2F&plan=pro",
-            drop_tracking_params=True,
+            drop_query_params={"source", "from"},
         )
         assert first == second == "https://x.io/pricing?plan=pro"
 

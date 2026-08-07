@@ -1,7 +1,7 @@
 """CLI entry point: python -m recon_agent ...
 
 Experimental-mode defaults (full-feature). Flags only ADD guardrails:
-  --safe-mode        turn on the full destructive deny-list + idempotent-only forms
+  --safe-mode        use DOM-safe controls, policy rules, and idempotent forms
   --no-llm           deterministic crawl only (0 token)
   --no-scope         disable host scoping (follow cross-domain)
   --respect-robots   honor robots.txt
@@ -88,7 +88,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--config", help="path to YAML config")
     p.add_argument("--output", help="output dir for reports")
     p.add_argument("--safe-mode", action="store_true",
-                   help="enable destructive deny-list + idempotent-only form submit")
+                   help="use DOM-safe controls and idempotent-only form submit")
     p.add_argument("--no-llm", action="store_true", help="deterministic crawl only")
     p.add_argument("--no-scope", action="store_true", help="disable host scoping")
     p.add_argument("--respect-robots", action="store_true", help="honor robots.txt")

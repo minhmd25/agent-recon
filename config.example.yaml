@@ -19,10 +19,23 @@ scope:
   respect_robots: false     # experimental: ignore robots by default
 
 safety:
-  safe_mode: true         # true => destructive deny-list + idempotent-only forms
+  safe_mode: true         # true => click only structurally non-mutating controls
+  click_unclassified_controls: false
   # rate_limit_rps: 2       # safe_mode defaults to 2; set explicitly to override
   submit_mutating_forms: false  # safe example; aggressive mode may set true
   require_auth: false
+
+# Optional application/user policy. Core crawling has no built-in product or
+# language keyword lists; add local patterns only when the target needs them.
+policy:
+  interaction_allow_patterns: []
+  interaction_deny_patterns: []
+  interaction_always_deny_patterns: []
+  passive_probe_paths: []
+  ignored_crawl_query_params: []
+  navigation_query_params: []
+  challenge_url_patterns: []
+  challenge_status_codes: []
 
 budget:                     # convergence limits (NOT safety) — keep these
   max_pages: 500
@@ -34,11 +47,17 @@ budget:                     # convergence limits (NOT safety) — keep these
   max_sitemap_urls: 60
   max_sitemap_urls_per_template: 2
   max_pages_per_url_template: 5
+  min_state_samples_per_family: 3
+  state_similarity_threshold: 0.85
+  state_consensus_ratio: 0.75
+  family_probe_interval: 25
   max_failed_pages_per_template: 2
   max_consecutive_blocked_pages: 10
   stop_on_challenge: true
   max_crawl_seconds: 600
-  max_distinct_per_segment: 12   # >this many siblings at a leaf => {slug}
+  max_js_scan_seconds: 30
+  max_js_fetch_seconds: 5
+  max_distinct_per_segment: 12   # learn high-cardinality path positions
   max_llm_calls: 200
   max_llm_tokens: 500000
 

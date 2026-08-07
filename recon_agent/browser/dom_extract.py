@@ -191,14 +191,6 @@ DOM_EXTRACT_JS = r"""
 
   const isModalCloseControl = (el) => {
     if (!inActiveModal(el)) return false;
-    const labels = [
-      el.getAttribute("aria-label") || "",
-      el.getAttribute("title") || "",
-      el.textContent || "",
-      el.value || "",
-    ].map((value) => value.replace(/\s+/g, " ").trim().toLowerCase()).filter(Boolean);
-    const closeLabel = /^(close|dismiss|cancel|not now|maybe later|later|skip|x|×|✕|✖|đóng|bỏ qua|để sau)$/i;
-    if (labels.some((label) => closeLabel.test(label))) return true;
     if (
       el.hasAttribute("data-dismiss") ||
       el.hasAttribute("data-close") ||
@@ -319,22 +311,23 @@ DOM_EXTRACT_JS = r"""
       (tag === "button" && (!declaredType || declaredType === "submit")) ||
       (tag === "input" && (declaredType === "submit" || declaredType === "image"))
     );
-    // Auth SDK buttons are often plain buttons inside a dialog, not forms. A
-    // safe crawl must not start an OAuth flow just because the label is only
-    // "Google" or "GitHub". Preserve a structural hint for the Python guard.
+    // Credential fields are a language-independent authentication signal.
+    // OAuth-only controls have no such signal, but safe mode treats otherwise
+    // unclassified buttons as observe-only by default.
     const authSurface = b.closest("form, dialog, [role='dialog'], [aria-modal='true']");
-    const authContext = authSurface
-      ? (authSurface.innerText || authSurface.textContent || "").toLowerCase().slice(0, 1000)
-      : "";
-    const authLabel = [
-      buttonText,
-      b.getAttribute("aria-label") || "",
-      b.getAttribute("title") || "",
-    ].join(" ").toLowerCase();
     const isAuthAction = Boolean(
       authSurface &&
-      /(sign[ -]?in|log[ -]?in|login|oauth|authenticate|continue with)/i.test(authContext) &&
-      /(google|github|microsoft|apple|facebook|sign[ -]?in|log[ -]?in|continue)/i.test(authLabel)
+      authSurface.querySelector(
+        "input[type='password'], input[autocomplete='current-password'], " +
+        "input[autocomplete='one-time-code']"
+      )
+    );
+    const role = (b.getAttribute("role") || "").toLowerCase();
+    const isNavigationControl = Boolean(
+      role === "tab" ||
+      b.hasAttribute("aria-controls") ||
+      b.hasAttribute("aria-expanded") ||
+      b.hasAttribute("popovertarget")
     );
     return {
       text: buttonText,
@@ -345,6 +338,7 @@ DOM_EXTRACT_JS = r"""
       submits_form: submitsForm,
       global_control: Boolean(b.closest("nav, header, footer")),
       is_auth_action: isAuthAction,
+      is_navigation_control: isNavigationControl,
       visible: isVisible(b),
       enabled: isEnabled(b),
       in_active_modal: inActiveModal(b),
@@ -363,27 +357,17 @@ DOM_EXTRACT_JS = r"""
     return field;
   });
 
-  // ---- cheap api-endpoint scrape: inline scripts + data-* attrs ----------
-  // Just a first-pass regex over inline <script> text and url-ish data
-  // attributes; the heavy JS-bundle extraction lives in agent/js_extractor.py.
+  // ---- cheap endpoint scrape: URL-valued data attributes -----------------
+  // Inline scripts are analyzed separately with request-call and learned-
+  // namespace evidence. Here we inspect every data-* attribute structurally,
+  // without assigning endpoint meaning to a fixed attribute or route name.
   const endpointSet = new Set();
-  const PATH_RE = /["'`](\/(?:api|v\d+|graphql|rest|ajax)[\w\-./{}:]*)["'`]/g;
-  const scripts = document.querySelectorAll("script:not([src])");
-  Array.prototype.forEach.call(scripts, (s) => {
-    const txt = s.textContent || "";
-    let m;
-    while ((m = PATH_RE.exec(txt)) !== null) {
-      endpointSet.add(m[1]);
-    }
-  });
-  // data-url / data-href / data-action / data-endpoint attributes anywhere.
-  const dataEls = document.querySelectorAll(
-    "[data-url], [data-href], [data-action], [data-endpoint], [data-api]"
-  );
+  const dataEls = document.querySelectorAll("*");
   Array.prototype.forEach.call(dataEls, (el) => {
-    ["data-url", "data-href", "data-action", "data-endpoint", "data-api"].forEach((k) => {
-      const v = el.getAttribute(k);
-      if (v && (v.indexOf("/") === 0 || v.indexOf("http") === 0)) endpointSet.add(v);
+    Array.prototype.forEach.call(el.attributes || [], (attribute) => {
+      if (!attribute.name.startsWith("data-")) return;
+      const value = (attribute.value || "").trim();
+      if (/^(?:\/[^/]|https?:\/\/)[^\s]*$/i.test(value)) endpointSet.add(value);
     });
   });
 
@@ -394,6 +378,13 @@ DOM_EXTRACT_JS = r"""
     inputs: inputs,
     api_endpoints: Array.from(endpointSet),
     active_modal: activeModalInfo,
+    auth_surface: Array.prototype.some.call(
+      document.querySelectorAll(
+        "input[type='password'], input[autocomplete='current-password'], " +
+        "input[autocomplete='one-time-code']"
+      ),
+      isVisible
+    ),
   };
 }
 """
@@ -420,6 +411,7 @@ async def extract_interactions(page) -> dict:
         "inputs": result.get("inputs", []),
         "api_endpoints": result.get("api_endpoints", []),
         "active_modal": result.get("active_modal"),
+        "auth_surface": bool(result.get("auth_surface")),
     }
 
 

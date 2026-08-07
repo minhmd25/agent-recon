@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from recon_agent.browser.spa_nav import SpaNavigator
-from recon_agent.browser.url_families import UrlFamilyTracker
+from recon_agent.browser.url_families import (
+    StateFingerprint,
+    UrlFamilyTracker,
+    target_identity,
+)
 from recon_agent.config import ReconConfig
 from recon_agent.safety.rate_limit import RateLimiter
 from recon_agent.safety.scope import ScopeGuard
@@ -19,6 +23,7 @@ _EMPTY_DOM = {
     "api_endpoints": [],
     "active_modal": None,
 }
+_SAME_STATE = StateFingerprint(frozenset({"form:get:q", "count:buttons:2-4"}))
 
 
 class _Engine:
@@ -53,6 +58,15 @@ def test_relative_links_resolve_against_current_page():
     )
 
 
+def test_target_identity_is_exact_and_not_learned():
+    assert target_identity("HTTPS://Example.Test/items/1/?b=2&a=1") == (
+        "https://example.test/items/1?a=1&b=2"
+    )
+    assert target_identity("https://example.test/items/1") != target_identity(
+        "https://example.test/items/2"
+    )
+
+
 def test_navigation_filters_scope_robots_assets_and_traps():
     nav = _navigator(respect_robots=True)
     nav.engine.scope.set_robots("User-agent: *\nDisallow: /private\n")
@@ -62,6 +76,98 @@ def test_navigation_filters_scope_robots_assets_and_traps():
     assert nav._to_navigable("/static/app.js", "https://example.test/") is None
     assert nav._to_navigable("/public-key.asc", "https://example.test/") is None
     assert nav._to_navigable("/a/b/a/b/a/b", "https://example.test/") is None
+
+
+def test_url_family_learning_has_no_route_vocabulary_exceptions():
+    tracker = UrlFamilyTracker(3)
+    urls = [
+        "https://example.test/catalog/item-one/details",
+        "https://example.test/catalog/settings/details",
+        "https://example.test/catalog/recommend/details",
+    ]
+    tracker.observe(urls)
+
+    assert len({tracker.shape(url) for url in urls}) == 1
+
+
+def test_state_fingerprints_can_reopen_a_structural_family():
+    tracker = UrlFamilyTracker(3)
+    urls = [
+        "https://example.test/catalog/a/details",
+        "https://example.test/catalog/b/details",
+        "https://example.test/catalog/c/details",
+    ]
+    tracker.observe(urls)
+    common = StateFingerprint(frozenset({"form:get:q", "count:buttons:2-4"}))
+    distinct = StateFingerprint(frozenset({"form:post:file", "count:buttons:10-24"}))
+    tracker.record_state(urls[0], common)
+    tracker.record_state(urls[1], common)
+
+    assert tracker.is_equivalent_family(
+        urls[2], min_samples=2, similarity_threshold=0.85
+    )
+
+    tracker.record_state(urls[2], distinct)
+    assert not tracker.is_equivalent_family(
+        urls[2], min_samples=2, similarity_threshold=0.85
+    )
+
+    # A single incidental outlier must not permanently poison a stable family.
+    tracker.record_state(urls[0], common)
+    tracker.record_state(urls[1], common)
+    assert tracker.is_equivalent_family(
+        urls[2], min_samples=2, similarity_threshold=0.85
+    )
+    assert tracker.equivalence_stats(
+        urls[2], min_samples=2, similarity_threshold=0.85
+    ) == (5, 4, 4)
+
+
+def test_state_fingerprint_ignores_opaque_css_ids_and_endpoint_values():
+    first = {
+        **_EMPTY_DOM,
+        "buttons": [
+            {
+                "selector": "#radix-_R_ab12_-trigger-Model\\ One > button:nth-of-type(1)",
+                "type": "button",
+            }
+        ],
+        "api_endpoints": ["/api/models/alpha?locale=en"],
+    }
+    second = {
+        **_EMPTY_DOM,
+        "buttons": [
+            {
+                "selector": "#custom-content-xyz-trigger-Other\\ Name > button:nth-of-type(9)",
+                "type": "button",
+            }
+        ],
+        "api_endpoints": ["/api/models/beta?locale=vi"],
+    }
+
+    assert StateFingerprint.from_interactions(first) == (
+        StateFingerprint.from_interactions(second)
+    )
+
+
+def test_periodic_family_probe_does_not_leave_gate_open():
+    nav = _navigator()
+    nav.config.budget.max_pages_per_url_template = 2
+    nav.config.budget.min_state_samples_per_family = 2
+    nav.config.budget.family_probe_interval = 3
+    nav._family_tracker = UrlFamilyTracker(3)
+    urls = [
+        f"https://example.test/models/model-{index}/providers"
+        for index in range(10)
+    ]
+    nav._family_tracker.observe(urls)
+    for url in urls[:2]:
+        nav._family_tracker.record_state(url, _SAME_STATE)
+    nav._visited_targets.extend(urls[:2])
+
+    decisions = [nav._should_skip_equivalent_target(url) for url in urls[2:8]]
+
+    assert decisions == [True, True, False, True, True, False]
 
 
 @pytest.mark.asyncio
@@ -131,9 +237,43 @@ async def test_live_routes_are_explored_before_sitemap_seed_backlog():
 
 
 @pytest.mark.asyncio
+async def test_novelty_queue_rotates_away_from_sampled_family():
+    nav = _navigator()
+    nav._family_tracker = UrlFamilyTracker(3)
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    visited = []
+
+    async def visit(url):
+        visited.append(url)
+        nav.engine.page.url = url
+
+    async def explore(base_state, depth):
+        if base_state.endswith("/root"):
+            return [
+                "/models/model-a/providers",
+                "/models/model-b/providers",
+                "/models/model-c/providers",
+                "/distinct",
+            ]
+        nav._family_tracker.record_state(base_state, _SAME_STATE)
+        return []
+
+    nav._visit_base = visit
+    nav._explore_current = explore
+    await nav.crawl("https://example.test/root")
+
+    assert visited[:3] == [
+        "https://example.test/root",
+        "https://example.test/models/model-a/providers",
+        "https://example.test/distinct",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_dynamic_route_family_quota_caps_intermediate_slugs():
     nav = _navigator()
     nav.config.budget.max_pages_per_url_template = 2
+    nav.config.budget.min_state_samples_per_family = 2
     nav._family_tracker = UrlFamilyTracker(3)
     nav.engine.page = SimpleNamespace(url="about:blank")
     visited = []
@@ -145,6 +285,7 @@ async def test_dynamic_route_family_quota_caps_intermediate_slugs():
     async def explore(base_state, depth):
         if base_state.endswith("/root"):
             return [f"/models/model-{index}/providers" for index in range(20)]
+        nav._family_tracker.record_state(base_state, _SAME_STATE)
         return []
 
     nav._visit_base = visit
@@ -157,9 +298,41 @@ async def test_dynamic_route_family_quota_caps_intermediate_slugs():
 
 
 @pytest.mark.asyncio
+async def test_dequeue_observation_backstops_queue_producers():
+    nav = _navigator()
+    nav.config.budget.max_pages_per_url_template = 2
+    nav.config.budget.min_state_samples_per_family = 2
+    nav.config.budget.family_probe_interval = 0
+    nav._family_tracker = UrlFamilyTracker(3)
+    nav.engine.page = SimpleNamespace(url="about:blank")
+    visited = []
+
+    async def visit(url):
+        visited.append(url)
+        nav.engine.page.url = url
+
+    async def explore(base_state, depth):
+        if base_state.endswith("/root"):
+            return [f"/models/model-{index}/providers" for index in range(20)]
+        nav._family_tracker.record_state(base_state, _SAME_STATE)
+        return []
+
+    # Simulate a future queue producer that admits targets but does not perform
+    # eager family learning. The dequeue invariant must still converge.
+    nav._admit_family_targets = lambda targets: targets
+    nav._visit_base = visit
+    nav._explore_current = explore
+    await nav.crawl("https://example.test/root")
+
+    assert len([url for url in visited if "/models/" in url]) == 2
+    assert nav.family_targets_skipped == 18
+
+
+@pytest.mark.asyncio
 async def test_dynamic_family_quota_retroactively_caps_incremental_discovery():
     nav = _navigator()
     nav.config.budget.max_pages_per_url_template = 2
+    nav.config.budget.min_state_samples_per_family = 2
     nav._family_tracker = UrlFamilyTracker(3)
     nav.engine.page = SimpleNamespace(url="about:blank")
     visited = []
@@ -172,6 +345,7 @@ async def test_dynamic_family_quota_retroactively_caps_incremental_discovery():
         if base_state.endswith("/root"):
             return ["/models/model-0/providers"]
         if "/models/model-" in base_state:
+            nav._family_tracker.record_state(base_state, _SAME_STATE)
             index = int(base_state.split("model-")[1].split("/")[0])
             return [f"/models/model-{index + 1}/providers"]
         return []
@@ -273,13 +447,6 @@ async def test_challenge_detection_stops_seed_queue_immediately():
 
     assert visited == ["https://example.test/root"]
     assert nav.stop_reason.startswith("anti-automation challenge detected")
-
-
-def test_auth_page_detection_covers_common_route_shapes():
-    nav = _navigator()
-    assert nav._is_auth_page("https://example.test/login")
-    assert nav._is_auth_page("https://example.test/account/sign-in?next=/admin")
-    assert not nav._is_auth_page("https://example.test/articles/login-security")
 
 
 def test_content_anchors_are_skipped_but_plain_hash_routes_are_kept():

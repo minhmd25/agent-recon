@@ -17,7 +17,7 @@ def test_infers_common_fetch_xhr_and_client_methods():
       fetch('https://api.example.test/v2/audit', {method: 'POST'});
     """
 
-    assert regex_extract_requests(source) == [
+    assert regex_extract_requests(source, learned_namespaces={"/api"}) == [
         ("PATCH", "/api/users/42"),
         ("DELETE", "/api/items/7"),
         ("PUT", "/api/profile"),
@@ -27,8 +27,12 @@ def test_infers_common_fetch_xhr_and_client_methods():
     ]
 
 
-def test_ignores_unscoped_generic_method_calls():
-    assert regex_extract_requests("thing.post('/not-confident')") == []
+def test_client_variable_name_is_irrelevant_to_request_evidence():
+    assert regex_extract_requests(
+        "renamedTransport.post('/submit')", learned_namespaces={"/submit"}
+    ) == [
+        ("POST", "/submit")
+    ]
 
 
 def test_absolute_urls_and_json_api_paths_are_retained():
@@ -41,7 +45,7 @@ def test_absolute_urls_and_json_api_paths_are_retained():
     assert regex_extract_absolute_urls(source) == [
         "https://api.example.test/v1/users"
     ]
-    paths = regex_extract_endpoints(source)
+    paths = regex_extract_endpoints(source, learned_namespaces={"/api"})
     assert "/api/config.json" in paths
     assert "/static/config.json" not in paths
 
@@ -54,8 +58,19 @@ def test_generic_bundle_literals_need_request_context():
       const api = '/api/real-candidate';
     """
 
-    assert regex_extract_endpoints(source) == ["/api/real-candidate"]
-    assert regex_extract_requests(source) == [
+    assert regex_extract_endpoints(source) == []
+    assert regex_extract_endpoints(
+        source, learned_namespaces={"/api"}
+    ) == ["/api/real-candidate"]
+    assert regex_extract_requests(source, learned_namespaces={"/session"}) == [
         ("POST", "/session/start"),
         ("GET", "/togshop/flags"),
     ]
+
+
+def test_loose_literals_follow_learned_structure_not_route_vocabulary():
+    source = "const one='/protocol/items'; const two='/unseen/items';"
+
+    assert regex_extract_endpoints(
+        source, learned_namespaces={"/protocol"}
+    ) == ["/protocol/items"]

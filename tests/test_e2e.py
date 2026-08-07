@@ -3,7 +3,7 @@
 Runs with LLM disabled (fake/off) so it is deterministic and offline. Asserts:
   - dynamic XHR/fetch endpoints are discovered (not in static HTML)
   - id segments are templated ({id})
-  - the logout button is NOT clicked (logout guard)
+  - a configured session-ending control is NOT clicked
   - reports are written
 """
 
@@ -25,6 +25,8 @@ async def test_full_pipeline_offline(tmp_path):
         config.headless = True
         config.budget.max_pages = 30
         config.networkidle_ms = 1500
+        config.policy.passive_probe_paths = ["/sitemap.xml", "/openapi.json"]
+        config.policy.interaction_always_deny_patterns = [r"Đăng\s+xuất"]
 
         result = await ReconOrchestrator(config).run()
 
@@ -135,7 +137,7 @@ async def test_full_pipeline_offline(tmp_path):
     # #section-one/#section-two links must not enter the crawl queue.
     assert not any("section-one" in r or "section-two" in r for r in route_templates)
 
-    # --- logout guard: the logout button must NOT have been clicked ----------
+    # --- configured session-ending action must NOT have been clicked ---------
     actions = export["actions"]
     logout_clicks = [
         a for a in actions
@@ -146,8 +148,12 @@ async def test_full_pipeline_offline(tmp_path):
     assert not any("/api/v1/logout" in t for t in net_templates), \
         "logout endpoint was hit — guard failed"
     # it should be recorded as a skipped action
-    skipped = [a for a in actions if not a["performed"] and a["reason"] == "logout"]
-    assert skipped, "expected a skipped logout action in the audit log"
+    skipped = [
+        a
+        for a in actions
+        if not a["performed"] and a["reason"] == "policy-always-deny"
+    ]
+    assert skipped, "expected a policy-skipped action in the audit log"
 
     # --- reports written ------------------------------------------------------
     assert result["json_path"]

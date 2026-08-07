@@ -78,9 +78,21 @@ scope:
 
 safety:
   safe_mode: true
+  click_unclassified_controls: false
   rate_limit_rps: 2
   submit_mutating_forms: false
   require_auth: false
+
+policy:
+  interaction_allow_patterns: []
+  interaction_deny_patterns: []
+  interaction_always_deny_patterns: []
+  passive_probe_paths:
+    - "/sitemap.xml"
+  ignored_crawl_query_params: []
+  navigation_query_params: []
+  challenge_url_patterns: []
+  challenge_status_codes: []
 
 budget:
   max_pages: 50
@@ -90,6 +102,8 @@ budget:
   max_interaction_seconds_per_page: 20
   max_pages_per_url_template: 5
   max_crawl_seconds: 600
+  max_js_scan_seconds: 30
+  max_js_fetch_seconds: 5
 
 auth:
   enabled: false
@@ -100,7 +114,9 @@ llm:
 
 Nếu ứng dụng gọi API trên host khác, cần thêm host đó vào `scope.hosts`; nếu không, các request ngoài scope sẽ không được chủ động khám phá. Không nên dùng `--no-scope` trừ khi bạn hiểu rõ phạm vi được phép kiểm thử.
 
-`budget.max_interactions_per_page` là trần cứng cho số control trên mỗi URL/state. Crawler còn dừng sớm khi click liên tiếp không tạo thêm API/route/form, khi hết ngân sách thời gian của trang hoặc khi một URL family đã đủ số mẫu đại diện. `max_crawl_seconds` giúp thời gian hoàn tất report luôn có giới hạn dự đoán được. Crawler tự ưu tiên đóng modal, không click control phía sau overlay và đọc lại DOM sau mỗi interaction.
+`budget.max_interactions_per_page` là trần cứng cho số control trên mỗi URL/state. Crawler còn dừng sớm khi click liên tiếp không tạo thêm API/route/form, khi hết ngân sách thời gian của trang hoặc khi một URL family đã đủ mẫu và đạt đồng thuận UI-state. Hàng đợi ưu tiên family có ít state đã quan sát, nên một họ URL lớn không chiếm hết thời gian. `max_crawl_seconds` giới hạn crawl; `max_js_scan_seconds` và `max_js_fetch_seconds` ngăn bước quét bundle trước/sau crawl kéo dài vô hạn khi CDN không phản hồi. Crawler tự ưu tiên đóng modal, không click control phía sau overlay và đọc lại DOM sau mỗi interaction.
+
+Core crawler không chứa danh sách tên route hoặc từ khóa theo sản phẩm/ngôn ngữ. Những ngoại lệ thực sự thuộc target được khai báo trong `policy`: regex cho phép/từ chối interaction, đường dẫn tài liệu cần probe, query param bỏ qua khi định danh crawl, query param đánh dấu payload navigation, và tín hiệu challenge. Với JavaScript bundle, tool tin request-call syntax trước rồi học namespace endpoint từ traffic/runtime evidence; nó không mặc định coi `api`, `rest` hay một segment cụ thể là API.
 
 Các cờ CLI sẽ ghi đè giá trị tương ứng trong file cấu hình.
 
@@ -186,6 +202,8 @@ Mỗi lần chạy tạo một thư mục riêng, thường gồm:
 - `report.json`: dữ liệu có cấu trúc để xử lý tiếp bằng script hoặc CI.
 - `report.md`: báo cáo dễ đọc, tổng hợp endpoint và bằng chứng phát hiện.
 
+`report.json` còn chứa `state_graph`: các URL/state đã phát hiện, cạnh seed/live/interaction, chữ ký state và thống kê số node đã thăm. Graph dùng URL identity chính xác; URL-family chỉ dùng để xếp ưu tiên và chỉ được prune sau khi fingerprint DOM đạt đồng thuận.
+
 Log tiến trình được ghi ra terminal; khi kết thúc, tool in chính xác đường dẫn của hai báo cáo.
 
 Discovery hiện bao phủ các nguồn đáng chú ý sau:
@@ -193,7 +211,7 @@ Discovery hiện bao phủ các nguồn đáng chú ý sau:
 - XHR/fetch, WebSocket, SSE và beacon quan sát được khi chạy trang.
 - Request từ iframe, popup và worker.
 - JavaScript bundle và dynamic chunk.
-- OpenAPI/Swagger, sitemap, metadata OIDC và URL tài liệu phổ biến.
+- OpenAPI/Swagger, sitemap, metadata OIDC và tài liệu tại các path đã cấu hình.
 - Form, route phía client, modal, nội dung xuất hiện khi scroll.
 - GraphQL endpoint và operation name quan sát được.
 

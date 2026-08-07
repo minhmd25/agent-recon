@@ -19,10 +19,18 @@ scope:
   respect_robots: false     # experimental: ignore robots by default
 
 safety:
-  safe_mode: true         # true => destructive deny-list + idempotent-only forms
+  safe_mode: true         # DOM-safe controls; unknown controls are observe-only
   # rate_limit_rps: null    # e.g. 5 to throttle; null = no throttle
   submit_mutating_forms: false  # safe example; aggressive mode may set true
   require_auth: false
+
+policy:
+  # Target-specific discovery hint; kept in config rather than crawler code.
+  passive_probe_paths:
+    - "/sitemap.xml"
+  # This application's server-component transport is navigation, not an API.
+  navigation_query_params:
+    - "_rsc"
 
 budget:                     # convergence limits (NOT safety) — keep these
   max_pages: 500

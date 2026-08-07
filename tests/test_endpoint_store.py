@@ -112,6 +112,29 @@ def test_slug_trap_collapses_after_threshold():
     assert len(s.api_endpoints) < 20
 
 
+def test_learned_namespace_protects_siblings_without_route_names():
+    s = EndpointStore(max_distinct_per_segment=3)
+    # A descendant proves the second path position is a namespace context.
+    s.add_api("GET", "https://x.io/protocol/alpha/detail")
+    for value in ("alpha", "beta", "gamma", "delta"):
+        s.add_api("GET", f"https://x.io/protocol/{value}")
+
+    templates = {endpoint.url_template for endpoint in s.api_endpoints}
+    assert "https://x.io/protocol/{slug}" not in templates
+    assert "https://x.io/protocol/delta" in templates
+
+
+def test_crawl_query_ignores_only_configured_keys():
+    s = EndpointStore(ignored_crawl_query_params=["origin"])
+
+    assert s.crawl_key("https://x.io/page?origin=a&view=one") == s.crawl_key(
+        "https://x.io/page?origin=b&view=one"
+    )
+    assert s.crawl_key("https://x.io/page?origin=a&view=one") != s.crawl_key(
+        "https://x.io/page?origin=a&view=two"
+    )
+
+
 def test_routes_separate_from_api():
     s = EndpointStore()
     s.add_api("GET", "https://x.io/api/users/1")
@@ -177,10 +200,10 @@ def test_shared_footer_form_is_deduped_across_routes():
 
 
 def test_export_separates_api_documents_navigation_candidates_and_assets():
-    s = EndpointStore()
+    s = EndpointStore(navigation_query_params=["transport"])
     s.add_api("GET", "https://x.io/api/users", resource_type="fetch")
     s.add_api("GET", "https://x.io/page", resource_type="document")
-    s.add_api("GET", "https://x.io/page?_rsc=x", resource_type="fetch")
+    s.add_api("GET", "https://x.io/page?transport=x", resource_type="fetch")
     s.add_api("GET", "https://x.io/logo.svg", resource_type="fetch")
     s.add_api("GET", "https://x.io/api/inferred", source="js_bundle")
 
@@ -196,6 +219,18 @@ def test_export_separates_api_documents_navigation_candidates_and_assets():
     assert {endpoint["kind"] for endpoint in out["api_endpoints"]} == {
         "api", "candidate", "document", "navigation", "static_asset"
     }
+
+
+def test_navigation_transport_requires_explicit_policy():
+    default_store = EndpointStore()
+    configured_store = EndpointStore(navigation_query_params=["opaque"])
+    url = "https://x.io/page?opaque=state"
+
+    default_store.add_api("GET", url, resource_type="fetch")
+    configured_store.add_api("GET", url, resource_type="fetch")
+
+    assert default_store.export()["api_endpoints"][0]["kind"] == "api"
+    assert configured_store.export()["api_endpoints"][0]["kind"] == "navigation"
 
 
 def test_strong_document_observation_replaces_weak_bundle_resource_type():

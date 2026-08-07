@@ -8,10 +8,9 @@ Two passes (plan §6.6, §2):
      literal bundles where the regex provably misses things. Only invoked on
      hard chunks, and a no-op when the client is disabled.
 
-The regex pass is intentionally conservative about what it accepts as a path so
-it does not drown the report in noise (CSS selectors, dates, version strings),
-while still catching the three shapes that matter: `/api/...`, `/v<N>/...`, and
-absolute-path string literals.
+The regex pass is intentionally evidence-driven: request-call syntax is trusted
+directly, while loose path literals are accepted only below namespaces learned
+from runtime traffic. It does not assign meaning to route-segment spelling.
 """
 
 from __future__ import annotations
@@ -33,16 +32,6 @@ _REQUEST_TARGET = rf"(?:/{_PATH_BODY}|https?://{_ABS_BODY})"
 #    Group 1 is the inner path (without the leading slash, captured separately).
 _RE_QUOTED_PATH = re.compile(rf"""['"`](/{_PATH_BODY})['"`]""")
 
-# 2) Bare /api/... occurrences (also catches them inside template literals where
-#    the surrounding quote is a backtick farther away).
-#    The leading boundary (?<![A-Za-z0-9_]) ensures we only match at a real path
-#    start, never a slash buried inside a longer path.
-_RE_API = re.compile(rf"(?<![A-Za-z0-9_])(/api/{_PATH_BODY})")
-
-# 3) Versioned API roots: /v1/... /v2/... etc. (one or more digits after v).
-#    Same leading boundary — without it, "/v1/x" inside "/api/v1/x" would match
-#    as a phantom duplicate of the real /api/v1/x endpoint.
-_RE_VERSIONED = re.compile(rf"(?<![A-Za-z0-9_])(/v\d+/{_PATH_BODY})")
 _RE_ABSOLUTE_URL = re.compile(rf"['\"`](https?://{_ABS_BODY})['\"`]", re.IGNORECASE)
 
 _METHODS = "GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS"
@@ -52,7 +41,8 @@ _RE_XHR_OPEN = re.compile(
     re.IGNORECASE,
 )
 _RE_METHOD_CALL = re.compile(
-    rf"\b(?:axios|api|client|http)\s*\.\s*(?P<method>get|post|put|patch|delete|head|options)"
+    rf"\b(?:[A-Za-z_$][\w$]*\s*\.\s*)+"
+    rf"(?P<method>get|post|put|patch|delete|head|options)"
     rf"\s*\(\s*['\"`](?P<path>{_REQUEST_TARGET})['\"`]",
     re.IGNORECASE,
 )
@@ -74,13 +64,8 @@ _ASSET_EXT = (
     ".html", ".htm", ".json", ".txt", ".xml", ".mp4", ".webm", ".mp3",
 )
 
-# Single-segment paths that are almost always noise, not endpoints.
+# Structurally empty paths are noise, not endpoints.
 _NOISE_PATHS = frozenset({"/", "//"})
-_ENDPOINT_PREFIX_RE = re.compile(
-    r"^/(?:api(?:/|$)|v\d+(?:/|$)|graphql(?:/|$)|gql(?:/|$)|rest(?:/|$)|"
-    r"ajax(?:/|$)|rpc(?:/|$)|trpc(?:/|$)|\.well-known(?:/|$))",
-    re.IGNORECASE,
-)
 
 
 def _looks_like_asset(path: str) -> bool:
@@ -98,18 +83,12 @@ def _acceptable(path: str, *, allow_generic: bool = False) -> bool:
     # "//host" URL — those are external and handled by scope, not here.
     if path.startswith("//"):
         return False
-    # API routes sometimes legitimately end in .json/.xml. Apply the asset
-    # filter only to generic paths, not explicit API/versioned namespaces.
-    if _looks_like_asset(path) and not path.lower().startswith(("/api/", "/v")):
+    # A path observed in request-call syntax may legitimately point at a JSON
+    # or XML response. Loose literals need stronger filtering.
+    if _looks_like_asset(path) and not allow_generic:
         return False
     # Reject pure-punctuation or regex-looking fragments (e.g. "/." , "/{}").
     if not any(c.isalnum() for c in path):
-        return False
-    # A quoted path literal by itself is commonly a page route, schema string,
-    # or vendor-library constant. Only endpoint-shaped namespaces are accepted
-    # without request-call context. fetch/axios/XHR extraction passes
-    # allow_generic=True because the call site itself is strong evidence.
-    if not allow_generic and not _ENDPOINT_PREFIX_RE.match(path):
         return False
     return True
 
@@ -119,55 +98,85 @@ def _acceptable_target(value: str, *, allow_generic: bool = False) -> bool:
         parts = urlsplit(value)
         if not parts.netloc or not parts.path:
             return False
-        return not _looks_like_asset(value) or parts.path.lower().startswith(("/api/", "/v"))
+        return allow_generic or not _looks_like_asset(value)
     return _acceptable(value, allow_generic=allow_generic)
 
 
-def regex_extract_endpoints(js_text: str) -> list[str]:
-    """Cheap, deterministic extraction of absolute-path endpoints from JS.
+def regex_extract_endpoints(
+    js_text: str,
+    *,
+    learned_namespaces: set[str] | frozenset[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Extract loose path literals under runtime-learned namespaces.
 
-    Matches three shapes — `/api/...`, `/v<N>/...`, and any absolute-path string
-    literal — filters out static-asset paths and noise, de-duplicates while
-    preserving first-seen order, and returns the resulting list.
+    A quoted path is weak evidence by itself, so an empty namespace set returns
+    no candidates. Request-call syntax is handled separately by
+    :func:`regex_extract_requests` and needs no namespace evidence.
     """
-    if not js_text:
+    if not js_text or not learned_namespaces:
+        return []
+
+    namespaces = tuple(
+        sorted(
+            {
+                value.rstrip("/") or "/"
+                for value in learned_namespaces
+                if value.startswith("/")
+            }
+        )
+    )
+    if not namespaces:
         return []
 
     seen: set[str] = set()
     ordered: list[str] = []
 
     def _add(candidate: str) -> None:
-        # Normalise an accidental trailing punctuation (e.g. from "/api/x".)
+        # Normalize accidental trailing punctuation after a quoted path.
         path = candidate.rstrip(".")
-        if not _acceptable(path):
+        in_learned_namespace = any(
+            path == namespace or path.startswith(namespace + "/")
+            for namespace in namespaces
+        )
+        if not in_learned_namespace or not _acceptable(path, allow_generic=True):
             return
         if path not in seen:
             seen.add(path)
             ordered.append(path)
 
-    # Quoted path literals (most reliable; the quotes bound the path exactly).
+    # Quotes provide the literal boundary; runtime evidence provides semantics.
     for match in _RE_QUOTED_PATH.finditer(js_text):
         _add(match.group(1))
-
-    # Bare /api/... and /v<N>/... — catch these even when not nicely quoted
-    # (concatenation, template literals, route tables built at runtime).
-    for rex in (_RE_API, _RE_VERSIONED):
-        for match in rex.finditer(js_text):
-            _add(match.group(1))
 
     return ordered
 
 
-def regex_extract_requests(js_text: str) -> list[tuple[str, str]]:
+def regex_extract_requests(
+    js_text: str,
+    *,
+    learned_namespaces: set[str] | frozenset[str] | tuple[str, ...] = (),
+) -> list[tuple[str, str]]:
     """Infer method+path from common fetch/XHR/HTTP-client call shapes.
 
     This intentionally handles only high-confidence syntax. Generic path literals
-    still flow through :func:`regex_extract_endpoints` as GET/unknown fallbacks.
+    flow through :func:`regex_extract_endpoints` only after namespace learning.
     """
     if not js_text:
         return []
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    namespaces = tuple(
+        value.rstrip("/") or "/"
+        for value in learned_namespaces
+        if value.startswith("/")
+    )
+
+    def has_namespace_evidence(value: str) -> bool:
+        path = urlsplit(value).path
+        return any(
+            path == namespace or path.startswith(namespace + "/")
+            for namespace in namespaces
+        )
 
     def add(method: str, path: str) -> None:
         item = (method.upper(), path.rstrip("."))
@@ -175,8 +184,14 @@ def regex_extract_requests(js_text: str) -> list[tuple[str, str]]:
             seen.add(item)
             found.append(item)
 
-    for regex in (_RE_XHR_OPEN, _RE_METHOD_CALL):
-        for match in regex.finditer(js_text):
+    for match in _RE_XHR_OPEN.finditer(js_text):
+        add(match.group("method"), match.group("path"))
+
+    # ``client.get(path)`` alone is ambiguous with routers and collections.
+    # Accept arbitrary client variable names only after traffic/request evidence
+    # has established that path namespace.
+    for match in _RE_METHOD_CALL.finditer(js_text):
+        if has_namespace_evidence(match.group("path")):
             add(match.group("method"), match.group("path"))
 
     for match in _RE_FETCH.finditer(js_text):
@@ -196,7 +211,7 @@ def regex_extract_absolute_urls(js_text: str) -> list[str]:
     found: list[str] = []
     for match in _RE_ABSOLUTE_URL.finditer(js_text):
         value = match.group(1).rstrip(".")
-        if _acceptable_target(value, allow_generic=True) and value not in seen:
+        if _acceptable_target(value) and value not in seen:
             seen.add(value)
             found.append(value)
     return found

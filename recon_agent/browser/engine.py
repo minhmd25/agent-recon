@@ -29,7 +29,12 @@ class PlaywrightEngine:
         self._browser = None
         self._context = None
         self.page = None
-        self.collector = NetworkCollector(store, scope)
+        self.collector = NetworkCollector(
+            store,
+            scope,
+            challenge_url_patterns=config.policy.challenge_url_patterns,
+            challenge_status_codes=config.policy.challenge_status_codes,
+        )
 
     async def start(self) -> None:
         self._pw = await async_playwright().start()

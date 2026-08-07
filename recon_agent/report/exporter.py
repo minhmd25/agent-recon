@@ -125,6 +125,15 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
             f"{_md_escape(stats.get('form_count', 0))} forms, "
             f"{_md_escape(stats.get('action_count', 0))} actions"
         )
+    graph_stats = store_export.get("state_graph", {}).get("stats", {})
+    if graph_stats:
+        lines.append(
+            "- **State graph:** "
+            f"{_md_escape(graph_stats.get('visited_node_count', 0))} visited / "
+            f"{_md_escape(graph_stats.get('node_count', 0))} discovered nodes, "
+            f"{_md_escape(graph_stats.get('edge_count', 0))} edges, "
+            f"{_md_escape(graph_stats.get('state_signature_count', 0))} unique signatures"
+        )
     lines.append("")
 
     # ---- Surface endpoints, separated by evidence/kind ---------------------
@@ -233,7 +242,14 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
         fh.write("\n".join(lines).rstrip() + "\n")
 
 
-def write_reports(store, config, meta: dict, out_dir: str) -> tuple[str, str]:
+def write_reports(
+    store,
+    config,
+    meta: dict,
+    out_dir: str,
+    *,
+    extra_export: dict | None = None,
+) -> tuple[str, str]:
     """Write both ``report.json`` and ``report.md`` into ``out_dir``.
 
     ``store`` is a live ``EndpointStore`` and ``config`` a ``ReconConfig``; this
@@ -247,6 +263,8 @@ def write_reports(store, config, meta: dict, out_dir: str) -> tuple[str, str]:
     os.makedirs(out_dir, exist_ok=True)
 
     store_export = store.export()
+    if extra_export:
+        store_export.update(extra_export)
 
     # Enrich meta from config without clobbering anything the caller set. Read
     # config defensively (getattr) so a partially-built/mock config still works.

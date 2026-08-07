@@ -51,7 +51,10 @@ def test_sitemap_sampling_caps_high_cardinality_intermediate_slugs():
     )
 
     model_slugs = [url for url in selected if "/models/model-" in url]
-    assert len(model_slugs) == 3
+    # Sampling is vocabulary-free and stratified: the structurally unusual
+    # tail value is retained without a special "recommend" exception.
+    assert len(model_slugs) == 2
+    assert len([url for url in selected if "/models/" in url]) == 3
     assert "https://example.test/models/recommend/providers" in selected
     assert "https://example.test/docs/api" in selected
 
@@ -129,6 +132,96 @@ async def test_lazy_script_budget_counts_only_new_scripts():
         endpoint.url_template.endswith("/api/from-lazy")
         for endpoint in orchestrator.store.api_endpoints
     )
+
+
+@pytest.mark.asyncio
+async def test_bundle_literals_use_namespaces_learned_from_request_syntax():
+    class _Page:
+        async def evaluate(self, expression):
+            if "map(s => s.src)" in expression:
+                return []
+            return (
+                "fetch('/protocol/live'); "
+                "const hidden='/protocol/hidden'; "
+                "const unrelated='/account/page';"
+            )
+
+    class _ScriptEngine:
+        page = _Page()
+        collector = SimpleNamespace(script_urls=[])
+
+        async def fetch_text(self, _url):
+            return ""
+
+    config = ReconConfig(target_url="https://example.test/")
+    config.llm = LLMConfig(enabled=False)
+    orchestrator = ReconOrchestrator(config)
+    orchestrator.engine = _ScriptEngine()
+
+    await orchestrator._scan_js_bundles()
+
+    urls = {endpoint.url_template for endpoint in orchestrator.store.api_endpoints}
+    assert "https://example.test/protocol/live" in urls
+    assert "https://example.test/protocol/hidden" in urls
+    assert "https://example.test/account/page" not in urls
+
+
+@pytest.mark.asyncio
+async def test_js_candidates_exclude_urls_known_to_be_documents():
+    class _Page:
+        async def evaluate(self, expression):
+            if "map(s => s.src)" in expression:
+                return []
+            return "fetch('/catalog/page'); fetch('/service/data');"
+
+    class _ScriptEngine:
+        page = _Page()
+        collector = SimpleNamespace(script_urls=[])
+
+        async def fetch_text(self, _url):
+            return ""
+
+    config = ReconConfig(target_url="https://example.test/")
+    config.llm = LLMConfig(enabled=False)
+    orchestrator = ReconOrchestrator(config)
+    orchestrator.engine = _ScriptEngine()
+    orchestrator._discovered_seeds = ["https://example.test/catalog/page"]
+
+    await orchestrator._scan_js_bundles()
+
+    urls = {endpoint.url_template for endpoint in orchestrator.store.api_endpoints}
+    assert "https://example.test/catalog/page" not in urls
+    assert "https://example.test/service/data" in urls
+
+
+@pytest.mark.asyncio
+async def test_js_bundle_fetches_have_a_separate_time_budget():
+    class _Page:
+        async def evaluate(self, expression):
+            if "map(s => s.src)" in expression:
+                return ["https://example.test/slow.js"]
+            return ""
+
+    class _SlowEngine:
+        page = _Page()
+        collector = SimpleNamespace(script_urls=[])
+
+        async def fetch_text(self, _url):
+            await asyncio.sleep(1)
+            return "fetch('/too-late')"
+
+    config = ReconConfig(target_url="https://example.test/")
+    config.llm = LLMConfig(enabled=False)
+    config.budget.max_js_scan_seconds = 0.03
+    config.budget.max_js_fetch_seconds = 0.01
+    orchestrator = ReconOrchestrator(config)
+    orchestrator.engine = _SlowEngine()
+
+    started = asyncio.get_running_loop().time()
+    await orchestrator._scan_js_bundles()
+
+    assert asyncio.get_running_loop().time() - started < 0.2
+    assert orchestrator.store.api_endpoints == []
 
 
 @pytest.mark.asyncio

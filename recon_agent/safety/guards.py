@@ -1,74 +1,95 @@
-"""Destructive-action guards (plan §5.2).
+"""Vocabulary-free interaction policy.
 
-In experimental (aggressive) mode the crawler clicks and submits *everything*
-to surface hidden endpoints. Exactly one guard stays on regardless of mode:
-
-  - LOGOUT_RE — clicking a logout control kills the authenticated session and
-    the rest of the crawl dies with it. This is functional self-protection, not
-    ethics, so it is ALWAYS enforced.
-
-The full destructive deny-list (DENY_RE) only activates under ``--safe-mode``
-(SafetyConfig.safe_mode); when on, matching actions are skipped and logged as
-"skipped: destructive". Both lists include Vietnamese terms because the primary
-targets are Vietnamese-language apps.
+The crawler core trusts browser semantics (for example a tab/disclosure or a
+dialog close control). Product- or language-specific copy belongs to optional
+user policy in configuration, never to a built-in keyword list.
 """
 
 from __future__ import annotations
 
 import re
-
-# Always-on: logout / sign-out controls in EN + VI. \s? tolerates "log out" /
-# "logout" / "sign out" spelling variants; \b keeps "flotation" etc. from matching.
-LOGOUT_RE: re.Pattern = re.compile(
-    r"\b(logout|log\s?out|sign\s?out|đăng\s?xuất|thoát)\b",
-    re.IGNORECASE,
-)
-
-# Full mutating/destructive deny-list — only consulted in safe_mode. Besides
-# irreversible actions, include common CRUD/workflow verbs: a button labelled
-# merely "Save" or "Invite" is still unsafe to click during a read-only run.
-DENY_RE: re.Pattern = re.compile(
-    r"\b("
-    r"delete|remove|destroy|drop|wipe|reset|refresh|regenerate|"
-    r"deactivate|close\s+account|pay|checkout|purchase|"
-    r"subscribe|upgrade|start\s+(?:free\s+)?trial|get\s+access|"
-    r"buy\s+now|order\s+now|place\s+order|donate|"
-    r"confirm|unsubscribe|send|publish|submit(?:\s+order)?|"
-    r"save|update|create|invite|approve|upload|apply|"
-    r"add|edit|archive|ban|enable|disable|accept|reject|"
-    r"xóa|hủy|thanh\s?toán|đăng\s?ký|nâng\s?cấp|mua\s+ngay|"
-    r"dùng\s+thử|gửi|xác\s?nhận|"
-    r"lưu|cập\s?nhật|tạo|mời|phê\s?duyệt|tải\s?lên|áp\s?dụng|"
-    r"thêm|sửa|lưu\s?trữ|chấp\s?nhận|từ\s?chối"
-    r")\b",
-    re.IGNORECASE,
-)
+from collections.abc import Iterable
+from dataclasses import dataclass
 
 
-def is_logout(text: str) -> bool:
-    """True if `text` looks like a logout / sign-out control."""
-    if not text:
-        return False
-    return LOGOUT_RE.search(text) is not None
+def _compile(patterns: Iterable[str]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(pattern, re.IGNORECASE) for pattern in patterns)
 
 
-def is_destructive(text: str) -> bool:
-    """True if `text` matches the destructive deny-list (logout not included)."""
-    if not text:
-        return False
-    return DENY_RE.search(text) is not None
+@dataclass(frozen=True)
+class InteractionPolicy:
+    safe_mode: bool
+    click_unclassified_controls: bool = False
+    allow_patterns: tuple[re.Pattern[str], ...] = ()
+    deny_patterns: tuple[re.Pattern[str], ...] = ()
+    always_deny_patterns: tuple[re.Pattern[str], ...] = ()
+
+    @classmethod
+    def from_config(cls, safety, policy) -> InteractionPolicy:
+        return cls(
+            safe_mode=bool(safety.safe_mode),
+            click_unclassified_controls=bool(
+                safety.click_unclassified_controls
+            ),
+            allow_patterns=_compile(policy.interaction_allow_patterns),
+            deny_patterns=_compile(policy.interaction_deny_patterns),
+            always_deny_patterns=_compile(
+                policy.interaction_always_deny_patterns
+            ),
+        )
+
+    @staticmethod
+    def _matches(patterns: tuple[re.Pattern[str], ...], text: str) -> bool:
+        return any(pattern.search(text) for pattern in patterns)
+
+    def decide(
+        self,
+        text: str,
+        *,
+        structurally_non_mutating: bool = False,
+    ) -> tuple[bool, str]:
+        """Return ``(skip, reason)`` for a browser control."""
+        value = text or ""
+        if self._matches(self.always_deny_patterns, value):
+            return True, "policy-always-deny"
+        if not self.safe_mode:
+            return False, ""
+        if self._matches(self.deny_patterns, value):
+            return True, "policy-deny"
+        if self._matches(self.allow_patterns, value):
+            return False, ""
+        if structurally_non_mutating or self.click_unclassified_controls:
+            return False, ""
+        return True, "unclassified-control"
+
+    def deny_reason(self, text: str) -> str:
+        """Return only an explicit configured denial, if any."""
+        value = text or ""
+        if self._matches(self.always_deny_patterns, value):
+            return "policy-always-deny"
+        if self.safe_mode and self._matches(self.deny_patterns, value):
+            return "policy-deny"
+        return ""
 
 
-def should_skip_interaction(text: str, safe_mode: bool) -> tuple[bool, str]:
-    """Decide whether to skip an interaction and why.
-
-    Precedence (logout always wins, even in aggressive mode):
-      - (True, "logout")       if `text` is a logout control.
-      - (True, "destructive")  if safe_mode AND `text` is destructive.
-      - (False, "")            otherwise (interact + record what we did).
-    """
-    if is_logout(text):
-        return True, "logout"
-    if safe_mode and is_destructive(text):
-        return True, "destructive"
-    return False, ""
+def should_skip_interaction(
+    text: str,
+    safe_mode: bool,
+    *,
+    structurally_non_mutating: bool = False,
+    click_unclassified_controls: bool = False,
+    allow_patterns: Iterable[str] = (),
+    deny_patterns: Iterable[str] = (),
+    always_deny_patterns: Iterable[str] = (),
+) -> tuple[bool, str]:
+    """Compatibility helper for callers that do not retain a policy object."""
+    return InteractionPolicy(
+        safe_mode=safe_mode,
+        click_unclassified_controls=click_unclassified_controls,
+        allow_patterns=_compile(allow_patterns),
+        deny_patterns=_compile(deny_patterns),
+        always_deny_patterns=_compile(always_deny_patterns),
+    ).decide(
+        text,
+        structurally_non_mutating=structurally_non_mutating,
+    )

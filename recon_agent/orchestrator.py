@@ -3,8 +3,8 @@
 Ties every layer together:
 
   Phase 0  Boot            : scope, browser up, init-script injected
-  Phase 1  Passive recon   : goto base, collectors on, robots, common paths, regex JS
-  Phase 2  Aggressive crawl: SPA-nav BFS, dom_extract, normalize/dedup, submit forms
+  Phase 1  Passive recon   : base page, collectors, configured documents, JS evidence
+  Phase 2  Active crawl    : novelty queue, DOM extraction, normalize/dedup, forms
   Phase 3  Selective agent : gating -> form-fill / auth / js-extract / classify
   Phase 4  Report          : export JSON + Markdown
 
@@ -45,7 +45,7 @@ from .browser.url_families import sample_url_families
 from .config import ReconConfig
 from .logsetup import get_logger
 from .report.exporter import write_reports
-from .safety.guards import is_logout
+from .safety.guards import InteractionPolicy
 from .safety.rate_limit import RateLimiter
 from .safety.scope import ScopeGuard
 from .store.endpoint_store import EndpointStore
@@ -53,18 +53,7 @@ from .store.models import (
     SIDE_EFFECT_IDEMPOTENT,
     ActionLog,
 )
-
-# Common config/doc paths worth probing directly (plan §6, Phase 1).
-COMMON_PATHS = [
-    "/sitemap.xml",
-    "/swagger.json",
-    "/openapi.json",
-    "/api/swagger.json",
-    "/api/docs",
-    "/api/openapi.json",
-    "/.well-known/openid-configuration",
-    "/graphql",
-]
+from .store.normalize import is_static_asset
 
 log = get_logger(__name__)
 
@@ -89,12 +78,19 @@ class ReconOrchestrator:
     def __init__(self, config: ReconConfig):
         self.config = config.finalize()
         self.store = EndpointStore(
-            max_distinct_per_segment=self.config.budget.max_distinct_per_segment
+            max_distinct_per_segment=self.config.budget.max_distinct_per_segment,
+            ignored_crawl_query_params=(
+                self.config.policy.ignored_crawl_query_params
+            ),
+            navigation_query_params=self.config.policy.navigation_query_params,
         )
         self.scope = ScopeGuard(self.config.scope)
         self.rate = RateLimiter(self.config.effective_rate_limit_rps)
         self.llm = LLMClient(self.config.llm, self.config.budget)
         self.engine = PlaywrightEngine(self.config, self.store, self.scope)
+        self._interaction_policy = InteractionPolicy.from_config(
+            self.config.safety, self.config.policy
+        )
         self.authenticated = False
         self._scanned_script_urls: set[str] = set()
         self._scanned_inline_hashes: set[str] = set()
@@ -108,6 +104,16 @@ class ReconOrchestrator:
         self._interaction_time_budget_hits = 0
         self._low_yield_page_stops = 0
         self._crawl_stop_reason = "not started"
+        self._state_graph_export: dict = {
+            "stats": {
+                "node_count": 0,
+                "visited_node_count": 0,
+                "edge_count": 0,
+                "state_signature_count": 0,
+            },
+            "nodes": [],
+            "edges": [],
+        }
         self._run_started_at: datetime | None = None
         self._run_started_monotonic: float | None = None
 
@@ -219,26 +225,25 @@ class ReconOrchestrator:
         # content validates. Many SPAs return their index HTML with 200 for every
         # unknown path; treating those as Swagger/GraphQL creates false positives.
         found_paths = 0
-        for path in COMMON_PATHS:
+        probe_paths = list(dict.fromkeys(self.config.policy.passive_probe_paths))
+        for path in probe_paths:
             url = urljoin(self.config.target_url, path)
             if not self.scope.in_scope(url):
                 continue
             text = await self.engine.fetch_text(url)
-            if text and await self._consume_discovery_document(path, url, text):
+            if text and await self._consume_discovery_document(url, text):
                 found_paths += 1
-        log.info("phase 1: probed %d common paths (%d responded)",
-                 len(COMMON_PATHS), found_paths)
+        log.info("phase 1: probed %d configured paths (%d validated)",
+                 len(probe_paths), found_paths)
 
         # regex-extract endpoints from inline + linked JS bundles
         await self._scan_js_bundles()
         log.info("phase 1 done: %d api endpoints so far", len(self.store.api_endpoints))
 
-    async def _consume_discovery_document(self, path: str, url: str, text: str) -> bool:
-        """Validate and consume one probed API/sitemap discovery document."""
-        if path.endswith(("openapi.json", "swagger.json")):
-            endpoints = extract_openapi_endpoints(text, url)
-            if not endpoints:
-                return False
+    async def _consume_discovery_document(self, url: str, text: str) -> bool:
+        """Classify a probed discovery document by validated content."""
+        endpoints = extract_openapi_endpoints(text, url)
+        if endpoints:
             self.store.add_api("GET", url, resource_type="document", source="network")
             for endpoint in endpoints:
                 if self.scope.in_scope(endpoint.url):
@@ -251,13 +256,11 @@ class ReconOrchestrator:
                     )
             return True
 
-        if path == "/sitemap.xml":
-            return await self._consume_sitemap(url, text)
+        if await self._consume_sitemap(url, text):
+            return True
 
-        if path == "/.well-known/openid-configuration":
-            endpoints = extract_oidc_endpoints(text)
-            if not endpoints:
-                return False
+        endpoints = extract_oidc_endpoints(text)
+        if endpoints:
             self.store.add_api("GET", url, resource_type="document", source="network")
             for endpoint in endpoints:
                 if self.scope.in_scope(endpoint.url):
@@ -266,15 +269,9 @@ class ReconOrchestrator:
                     )
             return True
 
-        if path == "/graphql" and looks_like_graphql(text):
+        if looks_like_graphql(text):
             self.store.add_api("POST", url, resource_type="graphql", source="api_spec")
             return True
-
-        if path == "/api/docs":
-            lowered = text.lower()
-            if "swagger-ui" in lowered or "redoc" in lowered or "openapi" in lowered:
-                self.store.add_api("GET", url, resource_type="document", source="network")
-                return True
         return False
 
     async def _consume_sitemap(self, url: str, text: str, depth: int = 0) -> bool:
@@ -299,6 +296,41 @@ class ReconOrchestrator:
         return True
 
     async def _scan_js_bundles(self) -> None:
+        scan_started = time.monotonic()
+        scan_limit = self.config.budget.max_js_scan_seconds
+
+        def remaining_scan_seconds() -> float | None:
+            if scan_limit <= 0:
+                return None
+            return max(0.0, scan_limit - (time.monotonic() - scan_started))
+
+        def document_identity(value: str) -> tuple[str, str, str]:
+            parts = urlsplit(urljoin(self.config.target_url, value))
+            path = parts.path.rstrip("/") or "/"
+            return parts.scheme.lower(), parts.netloc.lower(), path
+
+        known_navigation_identities = {
+            document_identity(value)
+            for value in (
+                self.config.target_url,
+                *self._discovered_seeds,
+                *(
+                    [self._post_login_url]
+                    if self._post_login_url
+                    else []
+                ),
+                *(
+                    node.get("url", "")
+                    for node in self._state_graph_export.get("nodes", [])
+                    if node.get("url")
+                ),
+                *(route.path for route in self.store.routes),
+            )
+        }
+
+        def is_known_navigation(value: str) -> bool:
+            return document_identity(value) in known_navigation_identities
+
         try:
             scripts = await self.engine.page.evaluate(
                 "() => Array.from(document.scripts).map(s => s.src).filter(Boolean)"
@@ -326,6 +358,10 @@ class ReconOrchestrator:
         observed_scripts = list(dict.fromkeys([*scripts, *self.engine.collector.script_urls]))
         new_script_count = 0
         for src in observed_scripts:
+            remaining = remaining_scan_seconds()
+            if remaining is not None and remaining <= 0:
+                log.warning("JS scan time budget exhausted (%gs)", scan_limit)
+                break
             if src in self._scanned_script_urls:
                 continue
             if not self.scope.in_scope(src):
@@ -337,28 +373,83 @@ class ReconOrchestrator:
             # every pass; this marks attempted URLs, while the per-pass counter
             # still allows newly-observed lazy chunks through.
             self._scanned_script_urls.add(src)
-            text = await self.engine.fetch_text(src)
+            fetch_limit = self.config.budget.max_js_fetch_seconds
+            timeout = fetch_limit if fetch_limit > 0 else None
+            if remaining is not None:
+                timeout = min(timeout, remaining) if timeout is not None else remaining
+            try:
+                if timeout is None:
+                    text = await self.engine.fetch_text(src)
+                else:
+                    text = await asyncio.wait_for(
+                        self.engine.fetch_text(src), timeout=timeout
+                    )
+            except TimeoutError:
+                log.debug("JS bundle fetch timed out after %gs: %s", timeout, src)
+                continue
             if text:
                 bundle_texts.append(text[:_MAX_BUNDLE_CHARS])
         log.debug("phase 1: scanning %d JS bundle(s) for endpoints", len(bundle_texts))
 
+        def learned_endpoint_namespaces() -> set[str]:
+            learned: set[str] = set()
+            for endpoint in self.store.api_endpoints:
+                if endpoint.resource_type == "document":
+                    continue
+                examples = endpoint.raw_examples or [endpoint.url_template]
+                if all(is_static_asset(example) for example in examples):
+                    continue
+                for example in examples:
+                    segments = [
+                        part for part in urlsplit(example).path.split("/") if part
+                    ]
+                    if segments:
+                        learned.add("/" + segments[0])
+            return learned
+
+        # Pass 1 trusts fetch/XHR evidence plus method calls inside namespaces
+        # already observed in runtime traffic.
+        inferred_paths: set[str] = set()
+        runtime_namespaces = learned_endpoint_namespaces()
         for text in bundle_texts:
-            inferred_paths: set[str] = set()
-            for method, ep in regex_extract_requests(text):
+            for method, ep in regex_extract_requests(
+                text, learned_namespaces=runtime_namespaces
+            ):
                 full = urljoin(self.config.target_url, ep)
-                if self.scope.in_scope(full):
+                if self.scope.in_scope(full) and not is_known_navigation(full):
                     self.store.add_api(method, full, source="js_bundle")
                     inferred_paths.add(ep)
-            for ep in regex_extract_endpoints(text):
+
+        # Fetch/XHR calls can establish additional namespaces. Re-run method
+        # calls with that expanded evidence before considering loose literals.
+        learned_namespaces = learned_endpoint_namespaces()
+        for text in bundle_texts:
+            for method, ep in regex_extract_requests(
+                text, learned_namespaces=learned_namespaces
+            ):
+                full = urljoin(self.config.target_url, ep)
+                if self.scope.in_scope(full) and not is_known_navigation(full):
+                    self.store.add_api(method, full, source="js_bundle")
+                    inferred_paths.add(ep)
+
+        for text in bundle_texts:
+            for ep in regex_extract_endpoints(
+                text, learned_namespaces=learned_namespaces
+            ):
                 if ep in inferred_paths:
                     continue
                 full = urljoin(self.config.target_url, ep)
-                if self.scope.in_scope(full):
+                if self.scope.in_scope(full) and not is_known_navigation(full):
                     self.store.add_api("GET", full, source="js_bundle")
+            # Absolute literals remain candidates but do not bootstrap a path
+            # namespace because they lack request-call evidence.
             for endpoint_url in regex_extract_absolute_urls(text):
                 if endpoint_url in inferred_paths:
                     continue
-                if self.scope.in_scope(endpoint_url):
+                if (
+                    self.scope.in_scope(endpoint_url)
+                    and not is_known_navigation(endpoint_url)
+                ):
                     self.store.add_api("GET", endpoint_url, source="js_bundle")
             # hard/minified bundles -> LLM (Phase-3-style, but cheap & local here)
             if self.llm.enabled and not self.llm.budget_exceeded() and len(text) > 2000:
@@ -401,6 +492,9 @@ class ReconOrchestrator:
             self._family_targets_skipped = navigator.family_targets_skipped
             self._interaction_time_budget_hits = navigator.interaction_time_budget_hits
             self._low_yield_page_stops = navigator.low_yield_page_stops
+            state_graph = getattr(navigator, "state_graph", None)
+            if state_graph is not None:
+                self._state_graph_export = state_graph.export()
             if navigator.stop_reason:
                 self._crawl_stop_reason = navigator.stop_reason
         # A second pass picks up lazy chunks observed while routes/buttons/forms
@@ -435,13 +529,16 @@ class ReconOrchestrator:
             form.skip_reason = "submit_mutating_forms disabled"
             return
 
-        # never submit a logout form
+        # Explicit target/user policy can deny a form in any language.
         joined = " ".join(
             str(f.get("name", "")) + " " + str(f.get("id", "")) for f in form.fields
         )
-        if is_logout(joined) or is_logout(form.action):
-            form.skip_reason = "logout form (guarded)"
-            log.debug("form skipped (logout guard): %s", form.action)
+        denial = self._interaction_policy.deny_reason(
+            f"{joined} {form.action}"
+        )
+        if denial:
+            form.skip_reason = denial
+            log.debug("form skipped (%s): %s", denial, form.action)
             return
 
         # When authenticated, don't re-submit the login form — it would churn the
@@ -612,12 +709,21 @@ class ReconOrchestrator:
     async def _finish(self) -> dict:
         await self.engine.stop()
         meta = self._build_meta()
-        export = self.store.export()
+        export = {
+            **self.store.export(),
+            "state_graph": self._state_graph_export,
+        }
         out_dir = self.config.output_dir
         if self.config.output_per_run:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             out_dir = os.path.join(out_dir, stamp)
-        json_path, md_path = write_reports(self.store, self.config, meta, out_dir)
+        json_path, md_path = write_reports(
+            self.store,
+            self.config,
+            meta,
+            out_dir,
+            extra_export={"state_graph": self._state_graph_export},
+        )
         log.info("report written: %s", md_path)
         return {
             "export": export,
@@ -649,6 +755,7 @@ class ReconOrchestrator:
             "family_targets_skipped": self._family_targets_skipped,
             "interaction_time_budget_hits": self._interaction_time_budget_hits,
             "low_yield_page_stops": self._low_yield_page_stops,
+            "state_graph": self._state_graph_export.get("stats", {}),
             "crawl_stop_reason": self._crawl_stop_reason,
             "max_pages": self.config.budget.max_pages,
             "rate_limit_rps": self.config.effective_rate_limit_rps,

@@ -13,6 +13,7 @@ Plus trap detectors: static assets (deprioritize) and repeating segments (cut).
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 _RE_ALL_DIGITS = re.compile(r"^\d+$")
@@ -31,22 +32,9 @@ _STATIC_EXT = (
     ".ppt", ".pptx",
 )
 
-_TRACKING_QUERY_KEYS = frozenset(
-    {
-        "from", "source", "ref", "referrer", "referral", "campaign",
-        "gclid", "fbclid", "msclkid", "mc_cid", "mc_eid",
-    }
-)
-
-
-def _is_tracking_query_key(key: str) -> bool:
-    lowered = key.lower()
-    return lowered in _TRACKING_QUERY_KEYS or lowered.startswith("utm_")
-
-
 def _template_segment(seg: str, position: int, sibling_counts: dict[int, int] | None,
                       max_distinct: int, min_slug_position: int,
-                      is_leaf: bool) -> str:
+                      is_leaf: bool, protected_positions: Collection[int]) -> str:
     """Map one path segment to a placeholder, or keep it literal."""
     if not seg:
         return seg
@@ -61,16 +49,17 @@ def _template_segment(seg: str, position: int, sibling_counts: dict[int, int] | 
     # High-cardinality slug: many distinct sibling values at this position means
     # the segment is really a parameter (article slugs, usernames, ...).
     #
-    # Two guards prevent over-collapsing:
-    #   1. Never collapse the top-level segment (position < min_slug_position):
-    #      the first path segment is virtually always a route name (api, admin),
-    #      never a parameter — collapsing it merges unrelated APIs.
-    #   2. Only collapse a LEAF segment. An intermediate segment with many
-    #      distinct values is a NAMESPACE (/api/v1/dashboard/.., /api/v1/users/..),
-    #      not a parameter. Real slug params are terminal (/posts/{slug}); the
-    #      cardinality there is genuine fan-out, whereas a busy namespace just has
-    #      many sibling resources, each with their own sub-paths.
-    if sibling_counts is not None and position >= min_slug_position and is_leaf:
+    # Two structural guards prevent over-collapsing:
+    #   1. Never collapse the top-level segment (position < min_slug_position),
+    #      because doing so merges unrelated application areas.
+    #   2. Only collapse a LEAF segment. Descendant evidence marks intermediate
+    #      positions as namespaces without naming any application route.
+    if (
+        sibling_counts is not None
+        and position >= min_slug_position
+        and position not in protected_positions
+        and is_leaf
+    ):
         count = sibling_counts.get(position)
         if count is not None and count >= max_distinct:
             return "{slug}"
@@ -81,6 +70,7 @@ def template_path(
     path: str,
     sibling_counts: dict[int, int] | None = None,
     max_distinct: int = 12,
+    protected_positions: Collection[int] = (),
 ) -> str:
     """Collapse variable path segments to placeholders.
 
@@ -99,22 +89,6 @@ def template_path(
     # its index so _template_segment can protect everything at or before it.
     first_real = next((i for i, s in enumerate(segments) if s != ""), 0)
     min_slug_position = first_real + 1
-    # API namespaces commonly have many literal resource siblings
-    # (/api/users, /api/events, /api/orders). They are distinct endpoints, not
-    # high-cardinality content slugs. Protect the resource segment while still
-    # allowing deeper values such as /api/posts/<article-slug> to collapse.
-    first_value = segments[first_real].lower() if first_real < len(segments) else ""
-    if first_value in {"api", "rest", "ajax", "graphql"} or re.fullmatch(
-        r"v\d+", first_value
-    ):
-        min_slug_position = first_real + 2
-        version_position = first_real + 1
-        if (
-            first_value == "api"
-            and version_position < len(segments)
-            and re.fullmatch(r"v\d+", segments[version_position].lower())
-        ):
-            min_slug_position = first_real + 3
     last_real = max((i for i, s in enumerate(segments) if s != ""), default=-1)
     out: list[str] = []
     for position, seg in enumerate(segments):
@@ -125,6 +99,7 @@ def template_path(
             _template_segment(
                 seg, position, sibling_counts, max_distinct, min_slug_position,
                 is_leaf=(position == last_real),
+                protected_positions=protected_positions,
             )
         )
     result = "/".join(out)
@@ -168,7 +143,8 @@ def normalize_url(
     drop_query_values: bool = False,
     sibling_counts: dict[int, int] | None = None,
     max_distinct: int = 12,
-    drop_tracking_params: bool = False,
+    drop_query_params: Collection[str] = (),
+    protected_path_positions: Collection[int] = (),
 ) -> str:
     """Canonicalize a URL for dedup.
 
@@ -180,17 +156,21 @@ def normalize_url(
     parsed = urlparse(url)
 
     templated_path = template_path(
-        parsed.path, sibling_counts=sibling_counts, max_distinct=max_distinct
+        parsed.path,
+        sibling_counts=sibling_counts,
+        max_distinct=max_distinct,
+        protected_positions=protected_path_positions,
     )
 
     # query: sort keys; optionally blank the values
     if parsed.query:
         pairs = parse_qsl(parsed.query, keep_blank_values=True)
-        if drop_tracking_params:
+        if drop_query_params:
+            ignored = {key.lower() for key in drop_query_params}
             pairs = [
                 (key, value)
                 for key, value in pairs
-                if not _is_tracking_query_key(key)
+                if key.lower() not in ignored
             ]
         if drop_query_values:
             pairs = [(k, "") for k, _ in pairs]
@@ -210,7 +190,10 @@ def normalize_url(
         had_leading_slash = route_fragment.startswith("/")
         route_path = route_fragment if had_leading_slash else "/" + route_fragment
         templated_fragment = template_path(
-            route_path, sibling_counts=sibling_counts, max_distinct=max_distinct
+            route_path,
+            sibling_counts=sibling_counts,
+            max_distinct=max_distinct,
+            protected_positions=protected_path_positions,
         )
         if not had_leading_slash:
             templated_fragment = templated_fragment.lstrip("/")

@@ -23,12 +23,7 @@ from ..store.endpoint_store import EndpointStore
 
 # Resource types that are "real" recon targets vs static noise.
 _INTERESTING = {"xhr", "fetch", "websocket", "eventsource", "document"}
-_BLOCKING_DOCUMENT_STATUSES = {403, 429, 503, 708}
-_CHALLENGE_PATH_RE = re.compile(
-    r"(?:/\.well-known/(?:vercel/)?security/request-challenge|"
-    r"/cdn-cgi/challenge-platform/|/(?:bot-)?challenge(?:/|$))",
-    re.IGNORECASE,
-)
+_BLOCKING_DOCUMENT_STATUSES = {403, 429, 503}
 
 
 def _param_names(
@@ -98,7 +93,14 @@ def _operation_names(post_data: str | None) -> tuple[str, ...]:
 class NetworkCollector:
     """Attach to a Playwright page and stream network events into the store."""
 
-    def __init__(self, store: EndpointStore, scope: ScopeGuard):
+    def __init__(
+        self,
+        store: EndpointStore,
+        scope: ScopeGuard,
+        *,
+        challenge_url_patterns: tuple[str, ...] | list[str] = (),
+        challenge_status_codes: set[int] | frozenset[int] = frozenset(),
+    ):
         self.store = store
         self.scope = scope
         self.script_urls: list[str] = []
@@ -108,6 +110,11 @@ class NetworkCollector:
         self.consecutive_blocked_documents = 0
         self.challenge_detected = False
         self.challenge_url: str | None = None
+        self._challenge_url_patterns = tuple(
+            re.compile(pattern, re.IGNORECASE)
+            for pattern in challenge_url_patterns
+        )
+        self._challenge_status_codes = frozenset(challenge_status_codes)
 
     def mark(self) -> int:
         """Return a cursor for route-to-request trigger attribution."""
@@ -118,7 +125,10 @@ class NetworkCollector:
         return list(dict.fromkeys(self._observed_endpoint_keys[marker:]))
 
     def _notice_challenge(self, url: str, status: int | None = None) -> None:
-        if _CHALLENGE_PATH_RE.search(url) or status == 708:
+        if (
+            any(pattern.search(url) for pattern in self._challenge_url_patterns)
+            or status in self._challenge_status_codes
+        ):
             self.challenge_detected = True
             self.challenge_url = url
 
@@ -270,7 +280,7 @@ async def drain_routes(page, store: EndpointStore) -> list[str]:
             continue
         # Frameworks frequently call replaceState for ordinary documentation
         # anchors. If the fragment targets an element in the current document,
-        # it is scroll state rather than a SPA route and must not enter the BFS.
+        # it is scroll state rather than a SPA route and must not enter the queue.
         try:
             resolved = urlsplit(urljoin(page.url, path))
             current = urlsplit(page.url)

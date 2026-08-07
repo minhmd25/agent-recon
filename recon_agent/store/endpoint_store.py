@@ -5,8 +5,8 @@ never merged): ApiEndpoint, UiRoute, FormSpec, plus an ActionLog audit trail.
 
 Dedup is driven by the normalization engine. The store also maintains
 `sibling_counts`: for every (path-prefix, segment-index) it counts distinct
-values seen, so high-cardinality positions collapse to {slug} on the fly — this
-is what stops calendar / faceted-search / slug traps from exploding the crawl.
+values seen, so high-cardinality leaf positions can collapse to placeholders.
+Browser-queue pruning is stricter and additionally requires UI-state consensus.
 """
 
 from __future__ import annotations
@@ -23,17 +23,29 @@ log = get_logger("net")
 
 
 class EndpointStore:
-    def __init__(self, max_distinct_per_segment: int = 12, spa_hash_routing: bool = True):
+    def __init__(
+        self,
+        max_distinct_per_segment: int = 12,
+        spa_hash_routing: bool = True,
+        ignored_crawl_query_params: tuple[str, ...] | list[str] = (),
+        navigation_query_params: tuple[str, ...] | list[str] = (),
+    ):
         self._api: dict[str, ApiEndpoint] = {}
         self._routes: dict[str, UiRoute] = {}
         self._forms: dict[str, FormSpec] = {}
         self.actions: list[ActionLog] = []
         self.max_distinct = max_distinct_per_segment
         self.spa_hash_routing = spa_hash_routing
+        self.ignored_crawl_query_params = tuple(ignored_crawl_query_params)
+        self.navigation_query_params = frozenset(navigation_query_params)
         # (path-prefix up to index) -> set of distinct values at that index
         self._segment_values: dict[int, defaultdict[str, set[str]]] = defaultdict(
             lambda: defaultdict(set)
         )
+        # A sibling context that has ever contained a non-leaf segment is a
+        # structural namespace. Protect its leaf-looking siblings from being
+        # collapsed solely by cardinality, without naming any route vocabulary.
+        self._contexts_with_descendants: set[tuple[int, str]] = set()
 
     # ---- sibling counting (trap defense) -------------------------------------
 
@@ -41,11 +53,15 @@ class EndpointStore:
         """Feed a path's segments into the sibling-cardinality tracker."""
         segs = path.split("/")
         prefix = ""
+        real_positions = [i for i, seg in enumerate(segs) if seg]
+        last_real = real_positions[-1] if real_positions else -1
         for i, seg in enumerate(segs):
             if seg == "":
                 prefix = prefix + "/"
                 continue
             self._segment_values[i][prefix].add(seg)
+            if i != last_real:
+                self._contexts_with_descendants.add((i, prefix))
             prefix = prefix.rstrip("/") + "/" + seg
 
     def _sibling_counts_for(self, path: str) -> dict[int, int]:
@@ -61,6 +77,18 @@ class EndpointStore:
             prefix = prefix.rstrip("/") + "/" + seg
         return counts
 
+    def _protected_positions_for(self, path: str) -> set[int]:
+        protected: set[int] = set()
+        prefix = ""
+        for i, seg in enumerate(path.split("/")):
+            if not seg:
+                prefix += "/"
+                continue
+            if (i, prefix) in self._contexts_with_descendants:
+                protected.add(i)
+            prefix = prefix.rstrip("/") + "/" + seg
+        return protected
+
     def _normalize(self, url: str) -> str:
         path = urlparse(url).path
         self._record_segments(path)
@@ -72,6 +100,7 @@ class EndpointStore:
             drop_query_values=True,
             sibling_counts=self._sibling_counts_for(path),
             max_distinct=self.max_distinct,
+            protected_path_positions=self._protected_positions_for(path),
         )
 
     def canonical_url(self, url: str) -> str:
@@ -96,9 +125,10 @@ class EndpointStore:
             url,
             spa_hash_routing=self.spa_hash_routing,
             drop_query_values=False,
-            drop_tracking_params=True,
+            drop_query_params=self.ignored_crawl_query_params,
             sibling_counts=self._sibling_counts_for(path),
             max_distinct=self.max_distinct,
+            protected_path_positions=self._protected_positions_for(path),
         )
 
     # ---- API endpoints -------------------------------------------------------
@@ -166,7 +196,7 @@ class EndpointStore:
         writer = (
             log.debug
             if resource_type == "document"
-            or "_rsc" in ep.param_names
+            or self.is_navigation_endpoint(ep)
             or is_static_asset(url)
             else log.info
         )
@@ -183,21 +213,25 @@ class EndpointStore:
 
     # ---- UI routes -----------------------------------------------------------
 
-    @staticmethod
-    def _endpoint_kind(ep: ApiEndpoint) -> str:
+    def is_navigation_endpoint(self, ep: ApiEndpoint) -> bool:
+        """Whether configured transport metadata marks an endpoint as navigation."""
+        return bool(self.navigation_query_params.intersection(ep.param_names))
+
+    def _endpoint_kind(self, ep: ApiEndpoint) -> str:
         """Classify an endpoint for honest reporting without losing raw data.
 
         The store intentionally retains every observation, but a browser
-        document, a Next.js RSC navigation payload, and an API request are not
-        equally useful. ``kind`` lets reports and CI use the right denominator
-        while keeping the backwards-compatible flat endpoint list.
+        document, a framework navigation payload, and an API request are not
+        equally useful. Target-specific transport parameters are declared in
+        policy rather than named here. ``kind`` lets reports and CI use the
+        right denominator while keeping the backwards-compatible flat list.
         """
         examples = ep.raw_examples or [ep.url_template]
         if any(is_static_asset(value) for value in examples):
             return "static_asset"
         if ep.resource_type == "document":
             return "document"
-        if "_rsc" in ep.param_names:
+        if self.is_navigation_endpoint(ep):
             return "navigation"
         if "network" in ep.sources or "api_spec" in ep.sources:
             return "api"
@@ -222,6 +256,7 @@ class EndpointStore:
                 seg_source,
                 sibling_counts=self._sibling_counts_for(seg_source),
                 max_distinct=self.max_distinct,
+                protected_positions=self._protected_positions_for(seg_source),
             )
             return "#" + tmpl
         base = parts.path or raw_path
@@ -230,6 +265,7 @@ class EndpointStore:
             base,
             sibling_counts=self._sibling_counts_for(base),
             max_distinct=self.max_distinct,
+            protected_positions=self._protected_positions_for(base),
         )
 
     def add_route(

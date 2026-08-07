@@ -1,14 +1,15 @@
 """SPA navigation engine (plan §6.4) — the hard core of the crawl.
 
-A SPA changes app state in-place; you cannot just goto() each link. So we BFS
-from a known base state:
+A SPA changes app state in-place; you cannot just goto() each link. The crawler
+uses a novelty-prioritized queue from a known base state:
 
   1. Return to base state (reload the base route, wait for settle).
   2. Snapshot the clickable elements (via dom_extract) and the route baseline.
-  3. For each unvisited clickable (filtered by the logout/destructive guard):
+  3. For each unvisited clickable allowed by DOM semantics and user policy:
         click -> wait for settle -> diff new API calls & routes -> record.
   4. Restore: history.back()/reload base; hard-reload if state is lost.
-  5. Newly discovered routes are queued (normalized & deduped by the store).
+  5. Newly discovered routes are queued with exact state identity; learned URL
+     family fingerprints affect priority and eventual pruning, not identity.
 
 Page, interaction, and failure budgets make this converge. Every interaction is
 followed by a fresh DOM snapshot so stale controls and overlays cannot create a
@@ -18,19 +19,20 @@ click/scroll loop.
 from __future__ import annotations
 
 import time
-from collections import deque
+from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
 from ..config import ReconConfig
 from ..logsetup import get_logger
-from ..safety.guards import should_skip_interaction
+from ..safety.guards import InteractionPolicy
 from ..safety.rate_limit import RateLimiter
 from ..store.endpoint_store import EndpointStore
 from ..store.models import ActionLog
 from ..store.normalize import has_repeating_segments, is_static_asset
 from .collectors import drain_init_calls, drain_routes
 from .dom_extract import extract_interactions, parse_forms
-from .url_families import UrlFamilyTracker
+from .state_graph import StateGraph
+from .url_families import StateFingerprint, UrlFamilyTracker, target_identity
 
 log = get_logger("crawl")
 
@@ -39,6 +41,17 @@ _MAX_SCROLL_PASSES = 2
 _CLICK_OK = "ok"
 _CLICK_FAILED = "failed"
 _CLICK_TARGET_CLOSED = "target_closed"
+
+_SOURCE_PRIORITY = {"base": -1, "live": 0, "seed": 1}
+
+
+@dataclass(frozen=True)
+class _QueuedTarget:
+    url: str
+    depth: int
+    source: str
+    parent: str
+    serial: int
 
 
 class SpaNavigator:
@@ -56,6 +69,9 @@ class SpaNavigator:
         self.rate = rate_limiter
         # on_form(form) -> awaitable: called for each discovered form (Phase 3 hook)
         self.on_form = on_form
+        self._interaction_policy = InteractionPolicy.from_config(
+            self.config.safety, self.config.policy
+        )
         self._pages_visited = 0
         self._clicked_interactions: set[str] = set()
         self._handled_forms: set[str] = set()
@@ -69,13 +85,18 @@ class SpaNavigator:
                 max(2, self.config.budget.max_pages_per_url_template + 1),
             )
         )
-        self._family_admitted_targets: list[str] = []
+        self._visited_targets: list[str] = []
+        self._family_skip_events: list[str] = []
+        self._family_quota_events: list[str] = []
+        self._reported_unconverged_families: set[tuple] = set()
         self._family_failures: dict[tuple, int] = {}
         self._passive_only_families: set[tuple] = set()
         self._family_targets_skipped = 0
         self._interaction_time_budget_hits = 0
         self._low_yield_page_stops = 0
         self._crawl_started_monotonic: float | None = None
+        self._queue_serial = 0
+        self.state_graph = StateGraph()
 
     @property
     def page(self):
@@ -102,31 +123,44 @@ class SpaNavigator:
         return self._low_yield_page_stops
 
     async def crawl(self, base_url: str, seeds: list[str] | None = None) -> None:
-        """Entry point: BFS over routes starting from base_url.
+        """Explore routes from ``base_url`` with family-state novelty priority.
 
         `seeds` are extra start URLs (e.g. a post-login landing page) queued at
         depth 0 alongside base_url, so an authenticated area is explored even
         when it isn't linked from the public entry point.
         """
-        # Live routes start ahead of passive sitemap hints. One sitemap seed is
-        # interleaved after every successfully explored page, so a 500-entry
-        # sitemap cannot consume the entire page budget before the application's
-        # own navigation graph gets a chance to run.
+        # Queue priority is recomputed from observed family-state novelty at
+        # every pop. Live discoveries win ties over passive seeds, but neither a
+        # sitemap backlog nor a huge live family can monopolize the crawl.
         self._crawl_started_monotonic = time.monotonic()
         all_start_targets = [base_url, *(seeds or [])]
         self._family_tracker.observe(all_start_targets)
-        self._family_admitted_targets = [base_url]
         admitted_seeds = self._admit_family_targets(
             [s for s in (seeds or []) if s and s != base_url]
         )
-        queue: deque[tuple[str, int]] = deque([(base_url, 0)])
-        seed_queue: deque[str] = deque(
-            admitted_seeds
-        )
+        queue: list[_QueuedTarget] = []
         seen_targets: set[str] = set()
+        scheduled_targets: set[str] = set()
+        self._enqueue_target(
+            queue,
+            scheduled_targets,
+            base_url,
+            depth=0,
+            source="base",
+            parent=base_url,
+        )
+        for seed in admitted_seeds:
+            self._enqueue_target(
+                queue,
+                scheduled_targets,
+                seed,
+                depth=0,
+                source="seed",
+                parent=base_url,
+            )
 
         while (
-            (queue or seed_queue)
+            queue
             and not self._abort_crawl
             and self._pages_visited < self.config.budget.max_pages
         ):
@@ -139,12 +173,11 @@ class SpaNavigator:
                 self._stop_reason = f"crawl time budget exhausted ({crawl_seconds:g}s)"
                 log.warning(self._stop_reason)
                 break
-            if not queue:
-                queue.append((seed_queue.popleft(), 0))
-            target, depth = queue.popleft()
+            queued = self._pop_novel_target(queue)
+            target, depth = queued.url, queued.depth
             if depth > self.config.budget.max_depth:
                 continue
-            target_key = self.store.crawl_key(target)
+            target_key = target_identity(target)
             if target_key in seen_targets:
                 continue
             seen_targets.add(target_key)
@@ -155,6 +188,18 @@ class SpaNavigator:
             if is_static_asset(target):
                 log.debug("skip non-page resource: %s", target)
                 continue
+            if target != base_url:
+                # Queue sources can evolve independently (live routes, links,
+                # sitemap hints, auth seeds). Make observation at consumption an
+                # invariant instead of trusting every producer to remember it.
+                # Set-based cardinality tracking makes this idempotent with the
+                # eager batch observation performed at enqueue time.
+                self._family_tracker.observe([target])
+                if self._should_skip_equivalent_target(target):
+                    self._family_targets_skipped += 1
+                    self._family_skip_events.append(target)
+                    log.debug("skip state-equivalent URL-family sibling: %s", target)
+                    continue
 
             if not await self._ensure_page():
                 self._abort_closed_browser(target)
@@ -193,6 +238,7 @@ class SpaNavigator:
                     )
                     continue
             self._pages_visited += 1
+            self._visited_targets.append(target)
 
             # the actual settled URL is our base state for restore comparisons
             base_state = self.page.url
@@ -208,20 +254,72 @@ class SpaNavigator:
             candidate_targets: list[str] = []
             for r in new_routes:
                 full = self._to_navigable(r, base_state)
-                if full and self.store.crawl_key(full) not in seen_targets:
+                if (
+                    full
+                    and target_identity(full) not in seen_targets
+                    and target_identity(full) not in scheduled_targets
+                ):
                     candidate_targets.append(full)
             for full in self._admit_family_targets(
                 list(dict.fromkeys(candidate_targets))
             ):
-                queue.append((full, depth + 1))
-            if seed_queue:
-                queue.append((seed_queue.popleft(), 0))
+                self._enqueue_target(
+                    queue,
+                    scheduled_targets,
+                    full,
+                    depth=depth + 1,
+                    source="live",
+                    parent=base_state,
+                )
 
         if not self._stop_reason:
             if self._pages_visited >= self.config.budget.max_pages:
                 self._stop_reason = "page budget exhausted"
             else:
                 self._stop_reason = "converged"
+
+    def _enqueue_target(
+        self,
+        queue: list[_QueuedTarget],
+        scheduled_targets: set[str],
+        target: str,
+        *,
+        depth: int,
+        source: str,
+        parent: str,
+    ) -> None:
+        identity = target_identity(target)
+        if identity in scheduled_targets:
+            return
+        scheduled_targets.add(identity)
+        self._queue_serial += 1
+        queue.append(
+            _QueuedTarget(
+                url=target,
+                depth=depth,
+                source=source,
+                parent=parent,
+                serial=self._queue_serial,
+            )
+        )
+        if target != parent:
+            self.state_graph.add_edge(parent, target, source)
+
+    def _pop_novel_target(self, queue: list[_QueuedTarget]) -> _QueuedTarget:
+        """Pop the target whose learned family has the fewest state samples."""
+        sample_counts = self._family_tracker.family_sample_counts()
+
+        def priority(item: _QueuedTarget) -> tuple[int, int, int, int]:
+            samples = sample_counts.get(self._family_tracker.shape(item.url), 0)
+            return (
+                samples,
+                _SOURCE_PRIORITY.get(item.source, 2),
+                item.depth,
+                item.serial,
+            )
+
+        index = min(range(len(queue)), key=lambda value: priority(queue[value]))
+        return queue.pop(index)
 
     async def _visit_base(self, url: str) -> None:
         """Navigate to a route, handling the three SPA cases correctly.
@@ -277,9 +375,18 @@ class SpaNavigator:
         if not raw.get("active_modal"):
             await self._reveal_lazy_content()
             raw = await extract_interactions(self.page)
+        state_fingerprint = StateFingerprint.from_interactions(raw)
         discovered: list[str] = []
         family = self._family_tracker.shape(base_state)
-        passive_only = family in self._passive_only_families
+        passive_only = (
+            family in self._passive_only_families
+            and self._family_tracker.is_equivalent_family(
+                base_state,
+                min_samples=self.config.budget.min_state_samples_per_family,
+                similarity_threshold=self.config.budget.state_similarity_threshold,
+                consensus_ratio=self.config.budget.state_consensus_ratio,
+            )
+        )
 
         failure_count = 0
         no_discovery_count = 0
@@ -412,14 +519,18 @@ class SpaNavigator:
                 if self.config.safety.safe_mode and (
                     btn.get("is_auth_action")
                     or (
-                        self._is_auth_page(base_state)
+                        raw.get("auth_surface")
                         and not btn.get("is_modal_close")
                     )
                 ):
                     skip, reason = True, "authentication"
                 else:
-                    skip, reason = should_skip_interaction(
-                        text, self.config.safety.safe_mode
+                    skip, reason = self._interaction_policy.decide(
+                        text,
+                        structurally_non_mutating=bool(
+                            btn.get("is_modal_close")
+                            or btn.get("is_navigation_control")
+                        ),
                     )
                 if skip:
                     self.store.log_action(
@@ -447,6 +558,12 @@ class SpaNavigator:
                     failure_count += 1
                 else:
                     failure_count = 0
+                    self.state_graph.add_edge(
+                        base_state,
+                        self.page.url or base_state,
+                        "interaction",
+                        selector,
+                    )
                     await drain_init_calls(self.page, self.store, self.engine.scope)
                     discovered.extend(await drain_routes(self.page, self.store))
                     await self._record_route_triggers(base_state, request_marker)
@@ -492,6 +609,12 @@ class SpaNavigator:
             if candidate is None:
                 break
 
+        self._family_tracker.record_state(base_state, state_fingerprint)
+        self.state_graph.record_state(
+            base_state,
+            self._family_tracker.shape(base_state),
+            state_fingerprint,
+        )
         return discovered
 
     @staticmethod
@@ -517,7 +640,7 @@ class SpaNavigator:
             if (
                 (endpoint := endpoint_by_key.get(key)) is not None
                 and endpoint.resource_type != "document"
-                and "_rsc" not in endpoint.param_names
+                and not self.store.is_navigation_endpoint(endpoint)
                 and not any(is_static_asset(value) for value in endpoint.raw_examples)
             )
         ]
@@ -546,40 +669,57 @@ class SpaNavigator:
             self.store.add_route(route_path, discovered_via="visit", triggers=triggers)
 
     def _admit_family_targets(self, targets: list[str]) -> list[str]:
-        """Apply a representative-page quota, including previously seen URLs.
-
-        Family learning is incremental. Once a path position becomes variable,
-        recompute every earlier admission with the new shape so URLs queued
-        before the threshold do not escape the quota under stale literal keys.
-        """
+        """Learn candidate URL structure without treating it as equivalence."""
         if not targets:
             return []
         self._family_tracker.observe(targets)
-        limit = max(1, self.config.budget.max_pages_per_url_template)
-        admitted: list[str] = []
-        for target in targets:
-            family = self._family_tracker.shape(target)
-            count = sum(
-                self._family_tracker.shape(previous) == family
-                for previous in self._family_admitted_targets
-            )
-            if count >= limit:
-                self._family_targets_skipped += 1
-                log.debug("skip URL-family sibling: %s", target)
-                continue
-            self._family_admitted_targets.append(target)
-            admitted.append(target)
-        return admitted
+        return targets
 
-    @staticmethod
-    def _is_auth_page(url: str) -> bool:
-        path = urlparse(url).path.lower().rstrip("/")
-        return any(
-            path == suffix or path.endswith(suffix)
-            for suffix in (
-                "/login", "/signin", "/sign-in", "/signup", "/sign-up",
-                "/register", "/auth",
+    def _should_skip_equivalent_target(self, target: str) -> bool:
+        """Prune only after URL shape and observed UI state both agree."""
+        family = self._family_tracker.shape(target)
+        visited_count = sum(
+            self._family_tracker.shape(previous) == family
+            for previous in self._visited_targets
+        )
+        if visited_count < max(1, self.config.budget.max_pages_per_url_template):
+            return False
+
+        sample_count, largest_cluster, required_consensus = (
+            self._family_tracker.equivalence_stats(
+                target,
+                min_samples=self.config.budget.min_state_samples_per_family,
+                similarity_threshold=self.config.budget.state_similarity_threshold,
+                consensus_ratio=self.config.budget.state_consensus_ratio,
             )
+        )
+        if largest_cluster < required_consensus:
+            if family not in self._reported_unconverged_families:
+                self._reported_unconverged_families.add(family)
+                log.info(
+                    "URL family remains open after quota: shape=%s "
+                    "visited=%d samples=%d consensus=%d/%d",
+                    family,
+                    visited_count,
+                    sample_count,
+                    largest_cluster,
+                    required_consensus,
+                )
+            return False
+
+        previous_quota_events = sum(
+            self._family_tracker.shape(previous) == family
+            for previous in self._family_quota_events
+        )
+        self._family_quota_events.append(target)
+        probe_interval = max(0, self.config.budget.family_probe_interval)
+        # A periodic probe lets a late outlier disprove equivalence and reopen
+        # the family. Count every post-quota decision, including probes; counting
+        # only skips would leave the counter stuck at the first probe boundary
+        # and accidentally admit every subsequent sibling.
+        return not (
+            probe_interval
+            and (previous_quota_events + 1) % probe_interval == 0
         )
 
     def _blocking_stop_reason(self) -> str:
