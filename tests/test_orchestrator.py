@@ -418,3 +418,74 @@ async def test_submit_form_is_not_marked_submitted_without_network_request():
     assert form.submitted is False
     assert form.skip_reason == "submit produced no network request"
     assert orchestrator.store.actions[-1].performed is False
+
+
+@pytest.mark.asyncio
+async def test_synthetic_input_request_is_observed_without_clicking_nearby_button():
+    orchestrator = ReconOrchestrator(ReconConfig(target_url="https://example.test/"))
+    page = _FormPage(emit_request=False)
+
+    class _ReactiveControl(_Control):
+        async def fill(self, value):
+            await super().fill(value)
+            page.emit_request("https://example.test/api/filter?q=test")
+
+    page.controls["title"] = _ReactiveControl()
+    page.root.controls = page.controls
+    orchestrator.engine = _FormEngine(page)
+    form = FormSpec(
+        action="https://example.test/catalog",
+        method="unknown",
+        ui_selector="#complex",
+        submit_selector="button[type='button']",
+        synthetic=True,
+        fields=[{"tag": "input", "type": "text", "name": "title"}],
+    )
+
+    await orchestrator._submit_form(form, {"title": "test"})
+
+    assert form.submitted is True
+    assert form.skip_reason is None
+    assert page.button.calls == []
+
+
+@pytest.mark.asyncio
+async def test_custom_button_combobox_selects_first_aria_option_before_submit():
+    orchestrator = ReconOrchestrator(ReconConfig(target_url="https://example.test/"))
+
+    class _Clickable(_Control):
+        async def click(self, timeout=None):
+            self.calls.append(("click", timeout))
+
+        async def press(self, key):
+            self.calls.append(("press", key))
+
+    class _ComboPage(_FormPage):
+        def __init__(self):
+            super().__init__(emit_request=True)
+            self.combo = _Clickable()
+            self.option = _Clickable()
+            self.controls["choice"] = self.combo
+            self.root.controls = self.controls
+
+        async def query_selector(self, selector):
+            if '[role="option"]' in selector:
+                return self.option
+            return await super().query_selector(selector)
+
+    page = _ComboPage()
+    orchestrator.engine = _FormEngine(page)
+    form = FormSpec(
+        action="https://example.test/api/run",
+        method="post",
+        ui_selector="#complex",
+        fields=[
+            {"tag": "button", "type": "combobox", "name": "choice", "aria_controls": "opts"}
+        ],
+    )
+
+    await orchestrator._submit_form(form, {"choice": "first"})
+
+    assert page.combo.calls == [("click", None)]
+    assert page.option.calls == [("click", None)]
+    assert form.submitted is True

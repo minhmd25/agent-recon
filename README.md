@@ -118,6 +118,8 @@ Nếu ứng dụng gọi API trên host khác, cần thêm host đó vào `scope
 
 Core crawler không chứa danh sách tên route hoặc từ khóa theo sản phẩm/ngôn ngữ. Những ngoại lệ thực sự thuộc target được khai báo trong `policy`: regex cho phép/từ chối interaction, đường dẫn tài liệu cần probe, query param bỏ qua khi định danh crawl, query param đánh dấu payload navigation, và tín hiệu challenge. Với JavaScript bundle, tool tin request-call syntax trước rồi học namespace endpoint từ traffic/runtime evidence; nó không mặc định coi `api`, `rest` hay một segment cụ thể là API.
 
+Khi có response thực, tool còn dùng MIME type để tách HTML/component navigation payload khỏi API; vì vậy các framework route không cần một danh sách query param cố định. `policy.navigation_query_params` chỉ còn là override cho transport không cung cấp content type đủ rõ.
+
 Các cờ CLI sẽ ghi đè giá trị tương ứng trong file cấu hình.
 
 ## Đăng nhập
@@ -164,7 +166,33 @@ recon-agent \
   --safe-mode
 ```
 
+Với OpenAI-compatible Chat Completions gateway, nên để secret trong file local đã gitignore thay vì YAML:
+
+```bash
+printf '%s\n' 'RECON_LLM_API_KEY=replace-me' > .env.recon
+chmod 600 .env.recon
+```
+
+```yaml
+llm:
+  enabled: true
+  provider: "openai-compatible"
+  model: "gateway/model-id"
+  base_url: "http://localhost:20128/v1"
+  auth_style: "bearer"
+  api_key_env: "RECON_LLM_API_KEY"
+  api_key_file: ".env.recon"
+  max_tokens_per_call: 4096
+  request_timeout_seconds: 60
+  max_retries: 2
+  max_form_repair_attempts: 2
+  max_js_enrichment_calls: 5
+  max_js_enrichment_seconds: 30
+```
+
 Có thể đổi model bằng `--llm-model <model-name>` hoặc trong phần `llm` của YAML.
+
+LLM chỉ được gọi cho form có constraint/semantics khó, biểu thức request JavaScript chưa giải được nhưng có bằng chứng call-site, và enrichment endpoint cuối phiên. Enrichment có schema gồm category, summary, sensitivity, auth likelihood, confidence và evidence basis; đây là suy luận riêng, không được trộn với status/content-type/source đã quan sát. Các endpoint document, navigation payload và static asset không bị gửi đi enrich.
 
 ## Các tùy chọn thường dùng
 
@@ -230,7 +258,7 @@ ruff check .
 ## Lỗi thường gặp
 
 - **Playwright báo thiếu browser executable:** chạy `python -m playwright install chromium`.
-- **LLM tự tắt vì thiếu credential:** đặt `ANTHROPIC_API_KEY` hoặc chạy rõ ràng với `--no-llm`.
+- **LLM tự tắt vì thiếu credential:** đặt biến trong `api_key_env`, cấu hình `api_key_file`, hoặc chạy rõ ràng với `--no-llm`.
 - **Không thấy API ở subdomain khác:** thêm API host vào `scope.hosts`.
 - **Login không thành công:** chạy với `--headful -v`, kiểm tra lại `login_url` và dùng tài khoản test không có MFA nếu luồng tự động chưa hỗ trợ MFA.
 - **Kết quả quá lớn hoặc crawl lâu:** giảm `max_pages`, `max_pages_per_url_template` hoặc `max_crawl_seconds`; thử `--stop-after-phase` để xác định phase gây tốn thời gian. Tăng `rate_limit_rps` làm nhanh hơn nhưng chỉ nên làm khi bạn có quyền và target chịu được tải.

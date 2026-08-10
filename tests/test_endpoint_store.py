@@ -233,6 +233,53 @@ def test_navigation_transport_requires_explicit_policy():
     assert configured_store.export()["api_endpoints"][0]["kind"] == "navigation"
 
 
+def test_navigation_payload_is_learned_from_response_content_type():
+    store = EndpointStore()
+    url = "https://x.io/catalog?opaque=state"
+    store.add_api("GET", url, resource_type="fetch")
+
+    store.attach_response("GET", url, 200, "text/x-component; charset=utf-8")
+
+    endpoint = store.export()["api_endpoints"][0]
+    assert endpoint["kind"] == "navigation"
+    assert endpoint["resource_type"] == "navigation"
+    assert endpoint["content_types"] == ["text/x-component"]
+
+
+def test_json_fetch_remains_an_api_without_route_vocabulary():
+    store = EndpointStore()
+    url = "https://x.io/opaque?state=value"
+    store.add_api("GET", url, resource_type="fetch")
+
+    store.attach_response("GET", url, 200, "application/json")
+
+    endpoint = store.export()["api_endpoints"][0]
+    assert endpoint["kind"] == "api"
+    assert endpoint["content_types"] == ["application/json"]
+
+
+def test_cancelled_fetch_matching_discovered_ui_state_is_navigation():
+    store = EndpointStore()
+    store.mark_navigation_url("https://x.io/catalog/item-42")
+    store.add_api(
+        "GET",
+        "https://x.io/catalog/item-42?opaque=state",
+        resource_type="fetch",
+    )
+
+    assert store.export()["api_endpoints"][0]["kind"] == "navigation"
+
+
+def test_json_api_wins_over_matching_ui_path_evidence():
+    store = EndpointStore()
+    url = "https://x.io/catalog/item-42"
+    store.mark_navigation_url(url)
+    store.add_api("GET", url, resource_type="fetch")
+    store.attach_response("GET", url, 200, "application/json")
+
+    assert store.export()["api_endpoints"][0]["kind"] == "api"
+
+
 def test_strong_document_observation_replaces_weak_bundle_resource_type():
     s = EndpointStore()
     s.add_api("GET", "https://x.io/contact", source="js_bundle")

@@ -75,7 +75,7 @@ auth:
 
 llm:
   enabled: true             # false => deterministic crawl only (0 token)
-  provider: "anthropic"     # any Anthropic-compatible endpoint (incl. relays)
+  provider: "anthropic"     # anthropic | openai-compatible | fake (tests)
   model: "claude-opus-4-8"  # for a relay, use the model id exposed by that relay
   # Custom endpoint (relay). The model talks to this URL. Leave null to use the
   # official Anthropic API, or set base_url here. base_url_env is the NAME of an
@@ -86,6 +86,13 @@ llm:
   # auth_token_env. Most relays want "bearer".
   auth_style: "auto"        # auto | x-api-key | bearer
   api_key_env: "ANTHROPIC_API_KEY"
+  # Optional raw-token or dotenv file; keep it local, gitignored, and chmod 0600.
+  api_key_file: null
   auth_token_env: "ANTHROPIC_AUTH_TOKEN"
   max_tokens_per_call: 1024
+  request_timeout_seconds: 60
+  max_retries: 2
+  max_form_repair_attempts: 2
+  max_js_enrichment_calls: 5
+  max_js_enrichment_seconds: 30
   form_field_threshold: 3   # forms with more fields than this -> LLM fill

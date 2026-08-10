@@ -29,10 +29,15 @@ class ApiEndpoint:
     param_names: tuple[str, ...] = ()                        # sorted query+body keys
     resource_type: str = "xhr"        # xhr | fetch | websocket | document | other
     status_codes: set[int] = field(default_factory=set)     # observed: {200, 401}
+    content_types: set[str] = field(default_factory=set)    # observed response MIME types
     operation_names: set[str] = field(default_factory=set) # GraphQL/RPC operations
     source: str = "network"           # network | api_spec | dom_attr | js_bundle
     sources: set[str] = field(default_factory=set)         # all observed provenance
     category: str | None = None       # filled later by the LLM classifier
+    # Structured, auditable LLM annotation. Discovery facts remain in the
+    # fields above; enrichment is deliberately separate so an inference can
+    # never be mistaken for an observed status/source/parameter.
+    enrichment: dict | None = None
 
     def key(self) -> str:
         return f"{self.method.upper()} {self.url_template} {','.join(self.param_names)}"
@@ -46,6 +51,7 @@ class ApiEndpoint:
     def merge(self, other: ApiEndpoint) -> None:
         """Fold another observation of the same endpoint into this one."""
         self.status_codes |= other.status_codes
+        self.content_types |= other.content_types
         self.operation_names |= other.operation_names
         self.sources |= other.sources
         for ex in other.raw_examples:
@@ -59,6 +65,8 @@ class ApiEndpoint:
             self.resource_type = other.resource_type
         if self.category is None and other.category is not None:
             self.category = other.category
+        if self.enrichment is None and other.enrichment is not None:
+            self.enrichment = dict(other.enrichment)
 
 
 @dataclass
@@ -87,15 +95,22 @@ class FormSpec:
     action: str
     method: str                       # get / post (lowercased html attr)
     fields: list[dict] = field(default_factory=list)
-    # each field dict: {tag,type,name,id,placeholder,required,options?}
+    # each field dict carries semantic metadata, constraints, and a stable selector.
     side_effect: str = SIDE_EFFECT_UNKNOWN
     ui_selector: str = ""             # stable selector to locate the form
+    submit_selector: str = ""         # preferred submit/action control
+    synthetic: bool = False            # inferred form-like container, not <form>
     submitted: bool = False           # did we actually submit it?
     skip_reason: str | None = None    # why we did NOT submit (if applicable)
-    filled_by: str = "none"           # none | heuristic | llm
+    filled_by: str = "none"           # none | heuristic | llm | cache
 
     def key(self) -> str:
-        names = ",".join(sorted(f.get("name", "") for f in self.fields))
+        names = ",".join(
+            sorted(
+                f.get("name") or f.get("id") or f.get("selector", "")
+                for f in self.fields
+            )
+        )
         return f"{self.method.lower()} {self.action} [{names}]"
 
 

@@ -27,7 +27,7 @@ _SENSITIVE_NAME_HINTS = ("password", "passwd", "pwd", "email", "e-mail", "file",
 
 # Input types we can fill with a deterministic heuristic value (no LLM needed).
 # Mirrors the value table in form_filler.py (CONTRACTS agent/form_filler.py).
-_SIMPLE_TYPES = {"text", "search", "number"}
+_SIMPLE_TYPES = {"text", "search", "number", "email", "password", "tel", "url"}
 
 # Field names that smell like a multi-step / wizard flow — these usually need the
 # agent to reason about *which* step we're on rather than a flat value map.
@@ -41,7 +41,9 @@ def _field_type(field: dict) -> str:
 
 def _field_name(field: dict) -> str:
     """Lowercased field name (may be empty for unnamed inputs)."""
-    return (field.get("name") or "").strip().lower()
+    return (
+        field.get("name") or field.get("id") or field.get("selector") or ""
+    ).strip().lower()
 
 
 def _is_sensitive(field: dict) -> bool:
@@ -97,14 +99,20 @@ def _is_guessable(field: dict) -> bool:
     ftype = _field_type(field)
     # Types the deterministic heuristic knows how to fill (see form_filler.py).
     known = _SIMPLE_TYPES | {
-        "email",
-        "password",
-        "tel",
-        "url",
         "date",
+        "datetime-local",
+        "month",
+        "week",
+        "time",
+        "color",
+        "range",
         "hidden",
         "checkbox",
         "radio",
+        "textarea",
+        "contenteditable",
+        "textbox",
+        "combobox",
     }
     if ftype in known:
         return True
@@ -133,6 +141,11 @@ def needs_agent_for_form(form: FormSpec, threshold: int) -> bool:
         return False
 
     fields = form.fields
+
+    # Browser constraints carry semantics that generic defaults cannot safely
+    # infer (especially arbitrary regular expressions and file accept filters).
+    if any(field.get("pattern") or field.get("accept") for field in fields):
+        return True
 
     # Trivial forms: at most two simple, named inputs. Pure heuristic territory.
     if len(fields) <= 2 and all(_is_simple_fillable(f) for f in fields):

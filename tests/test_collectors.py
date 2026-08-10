@@ -5,7 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from recon_agent.browser.collectors import NetworkCollector, _param_names, drain_routes
+from recon_agent.browser.collectors import (
+    NetworkCollector,
+    _param_names,
+    _semantic_resource_type,
+    drain_routes,
+)
 from recon_agent.config import ScopeConfig
 from recon_agent.safety.scope import ScopeGuard
 from recon_agent.store.endpoint_store import EndpointStore
@@ -33,6 +38,17 @@ def test_json_body_does_not_become_a_parameter_name():
         body,
         "application/json; charset=utf-8",
     ) == ("operationName", "query", "tenant")
+
+
+def test_router_state_header_marks_cancelled_fetch_as_navigation():
+    assert _semantic_resource_type(
+        "fetch",
+        {"x-framework-router-state": "opaque-state"},
+    ) == "navigation"
+    assert _semantic_resource_type(
+        "fetch",
+        {"accept": "application/json"},
+    ) == "fetch"
 
 
 def test_graphql_operations_merge_through_real_collector_path():

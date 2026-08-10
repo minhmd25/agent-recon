@@ -1,6 +1,10 @@
 """Method-aware JavaScript endpoint extraction tests."""
 
+import pytest
+
 from recon_agent.agent.js_extractor import (
+    has_unresolved_request_construction,
+    llm_extract_endpoints,
     regex_extract_absolute_urls,
     regex_extract_endpoints,
     regex_extract_requests,
@@ -74,3 +78,45 @@ def test_loose_literals_follow_learned_structure_not_route_vocabulary():
     assert regex_extract_endpoints(
         source, learned_namespaces={"/protocol"}
     ) == ["/protocol/items"]
+
+
+def test_only_unresolved_request_expressions_trigger_llm_candidate_pass():
+    assert has_unresolved_request_construction("fetch('/api/users')") is False
+    assert has_unresolved_request_construction("fetch('/api/users/' + userId)") is True
+    assert has_unresolved_request_construction("fetch(`/api/users/${userId}`)") is True
+    assert has_unresolved_request_construction("transport.post(makePath(id))") is True
+    assert has_unresolved_request_construction("router.push(makePath(id))") is False
+
+
+@pytest.mark.asyncio
+async def test_llm_extraction_requires_exact_http_request_evidence():
+    source = (
+        "const p='/api/users/'+id; fetch(p); "
+        "archive.get('/!DataSpaces/Version'); router.push('/settings');"
+    )
+
+    class _Client:
+        enabled = True
+
+        async def complete_json(self, *_args, **_kwargs):
+            return {
+                "endpoints": [
+                    {
+                        "path": "/api/users/{id}",
+                        "method": "GET",
+                        "evidence": "const p='/api/users/'+id; fetch(p)",
+                    },
+                    {
+                        "path": "/!DataSpaces/Version",
+                        "method": "GET",
+                        "evidence": "archive.get('/!DataSpaces/Version')",
+                    },
+                    {
+                        "path": "/invented",
+                        "method": "GET",
+                        "evidence": "fetch('/invented')",
+                    },
+                ]
+            }
+
+    assert await llm_extract_endpoints(source, _Client()) == ["/api/users/{id}"]

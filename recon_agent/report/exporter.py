@@ -96,7 +96,10 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
     lines.append(
         "- **LLM usage:** "
         f"{_md_escape(meta.get('llm_calls', 0))} calls, "
-        f"{_md_escape(meta.get('llm_tokens', 0))} tokens"
+        f"{_md_escape(meta.get('llm_tokens', 0))} tokens, "
+        f"{_md_escape(meta.get('llm_failures', 0))} failures; "
+        f"{_md_escape(meta.get('llm_enriched_endpoints', 0))} endpoints enriched, "
+        f"{_md_escape(meta.get('llm_js_enrichment_calls', 0))} JS evidence calls"
     )
     lines.append(f"- **Duration:** {_md_escape(meta.get('duration_seconds'))} seconds")
     lines.append(
@@ -141,22 +144,39 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
     lines.append("")
     api_endpoints = store_export.get("api_endpoints", [])
     api_headers = [
-        "Method", "Template", "Status Codes", "Source", "Category", "Params", "Operations"
+        "Method",
+        "Template",
+        "Status Codes",
+        "Content Types",
+        "Source",
+        "Category",
+        "Summary",
+        "Sensitivity",
+        "Auth",
+        "Confidence",
+        "Params",
+        "Operations",
     ]
 
     def endpoint_rows(endpoints: list[dict]) -> list[list[str]]:
-        return [
-            [
+        rows = []
+        for ep in endpoints[:_MAX_MD_ROWS_PER_GROUP]:
+            enrichment = ep.get("enrichment") or {}
+            rows.append([
                 _md_escape(ep.get("method")),
                 _md_escape(ep.get("url_template")),
                 _fmt_list(ep.get("status_codes")),
+                _fmt_list(ep.get("content_types")),
                 _fmt_list(ep.get("sources") or [ep.get("source")]),
                 _md_escape(ep.get("category")),
+                _md_escape(enrichment.get("summary")),
+                _md_escape(enrichment.get("sensitivity")),
+                _md_escape(enrichment.get("auth_likelihood")),
+                _md_escape(enrichment.get("confidence")),
                 _fmt_list(ep.get("param_names")),
                 _fmt_list(ep.get("operation_names")),
-            ]
-            for ep in endpoints[:_MAX_MD_ROWS_PER_GROUP]
-        ]
+            ])
+        return rows
 
     kind_titles = {
         "api": "Observed or Declared APIs",

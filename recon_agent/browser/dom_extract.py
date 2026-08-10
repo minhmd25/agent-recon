@@ -236,22 +236,72 @@ DOM_EXTRACT_JS = r"""
     );
   };
 
-  // ---- shared field descriptor for inputs/selects/textareas -------------
+  // ---- shared field descriptor for native and ARIA form controls --------
+  const fieldSelector = [
+    "input", "select", "textarea", "[contenteditable='true']:not(button)",
+    "[role='textbox']:not(button)", "[role='combobox']:not(button)"
+  ].join(", ");
+
+  const fieldLabel = (el) => {
+    const parts = [];
+    Array.prototype.forEach.call(el.labels || [], (label) => {
+      const text = (label.innerText || label.textContent || "").trim();
+      if (text) parts.push(text);
+    });
+    const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+    if (ariaLabel) parts.push(ariaLabel);
+    const labelledBy = (el.getAttribute("aria-labelledby") || "").split(/\s+/);
+    for (const id of labelledBy) {
+      const source = id && document.getElementById(id);
+      const text = source && (source.innerText || source.textContent || "").trim();
+      if (text) parts.push(text);
+    }
+    return Array.from(new Set(parts)).join(" ").slice(0, 240);
+  };
+
   const describeField = (el) => {
     const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute("role") || "").toLowerCase();
     const field = {
       tag: tag,
-      type: (el.getAttribute("type") || (tag === "select" ? "select" : tag)).toLowerCase(),
+      role: role,
+      type: (
+        (["textbox", "combobox"].includes(role) ? role : null) ||
+        (tag === "input" ? el.type : el.getAttribute("type")) || role ||
+        (el.isContentEditable ? "contenteditable" : (tag === "select" ? "select" : tag))
+      ).toLowerCase(),
       name: el.getAttribute("name") || "",
       id: el.id || "",
+      selector: generateSelector(el),
+      label: fieldLabel(el),
       placeholder: el.getAttribute("placeholder") || "",
+      autocomplete: el.getAttribute("autocomplete") || "",
+      inputmode: el.getAttribute("inputmode") || "",
+      pattern: el.getAttribute("pattern") || "",
+      min: el.getAttribute("min") || "",
+      max: el.getAttribute("max") || "",
+      step: el.getAttribute("step") || "",
+      minlength: el.getAttribute("minlength") || "",
+      maxlength: el.getAttribute("maxlength") || "",
+      accept: el.getAttribute("accept") || "",
+      aria_controls: el.getAttribute("aria-controls") || "",
+      aria_expanded: el.getAttribute("aria-expanded") || "",
       required: el.hasAttribute("required"),
-      value: el.getAttribute("value") || "",
+      readonly: el.hasAttribute("readonly"),
+      disabled: el.matches(":disabled") || el.getAttribute("aria-disabled") === "true",
+      multiple: el.hasAttribute("multiple"),
+      value: ("value" in el ? el.value : (el.textContent || "")) || "",
       checked: Boolean(el.checked),
+      visible: isVisible(el),
+      enabled: isEnabled(el),
     };
     if (tag === "select") {
-      // Capture option values so the heuristic filler can pick the first one.
-      field.options = Array.prototype.map.call(el.options, (o) => o.value);
+      field.options = Array.prototype.map.call(el.options, (o) => ({
+        value: o.value,
+        label: (o.textContent || "").trim().slice(0, 160),
+        disabled: Boolean(o.disabled),
+        selected: Boolean(o.selected),
+      }));
     }
     return field;
   };
@@ -316,20 +366,136 @@ DOM_EXTRACT_JS = r"""
     };
   });
 
-  // ---- forms ------------------------------------------------------------
-  const forms = Array.prototype.map.call(document.querySelectorAll("form"), (f) => {
-    const fieldEls = f.querySelectorAll("input, select, textarea");
+  // ---- semantic + inferred form surfaces --------------------------------
+  const syntheticActionSelector = [
+    "button[type='submit']", "input[type='submit']", "input[type='image']",
+    "[formaction]", "[data-action]"
+  ].join(", ");
+  const genericActionSelector = [
+    "button:not([type='reset']):not([aria-controls]):not([aria-expanded]):not([aria-haspopup])",
+    "[role='button']:not([aria-controls]):not([aria-expanded]):not([aria-haspopup])"
+  ].join(", ");
+
+  const formDescriptor = (f, synthetic) => {
+    const nativeForm = f.tagName.toLowerCase() === "form";
+    let fieldEls = f.matches && f.matches(fieldSelector) ? [f] : [];
+    fieldEls.push(...Array.prototype.filter.call(f.querySelectorAll(fieldSelector), (el) => {
+      if (!synthetic && el.form && el.form !== f) return false;
+      return true;
+    }));
+    // Native form-associated controls may live outside the form subtree.
+    if (!synthetic && f.tagName.toLowerCase() === "form") {
+      fieldEls = Array.from(new Set([...fieldEls, ...Array.from(f.elements || [])]))
+        .filter((el) => el.matches && el.matches(fieldSelector));
+    }
+    // Button-based ARIA comboboxes are fields only in a container that already
+    // has a real text/select control. This supports component-library forms
+    // without recreating the old false positive where standalone chart filters
+    // were each treated as an entire form.
+    if (fieldEls.length) {
+      const customChoices = Array.from(
+        f.querySelectorAll("button[role='combobox']")
+      ).filter((el) => isVisible(el) && !el.matches(":disabled"));
+      fieldEls = Array.from(new Set([...fieldEls, ...customChoices]));
+    }
+    const firstEnabled = (selectors) => {
+      for (const selector of selectors) {
+        const candidate = Array.from(f.querySelectorAll(selector)).find(isEnabled);
+        if (candidate) return candidate;
+      }
+      return null;
+    };
+    // Selector-list order does not define querySelector priority; choose an
+    // explicit native submit before any generic role/button in document order.
+    const semanticCustomForm = f.matches("[role='form'], [role='search']");
+    const submit = nativeForm ? firstEnabled([
+      "button[type='submit']",
+      "input[type='submit']",
+      "input[type='image']",
+      "button:not([type])",
+    ]) : firstEnabled([
+      syntheticActionSelector,
+      ...(semanticCustomForm ? [genericActionSelector] : []),
+    ]);
+    const action = f.getAttribute("action") || f.getAttribute("data-action") ||
+      (submit && submit.getAttribute("formaction")) || "";
+    const method = f.getAttribute("method") || f.getAttribute("data-method") ||
+      (submit && submit.getAttribute("formmethod")) || (synthetic ? "unknown" : "get");
     return {
-      action: f.getAttribute("action") || "",
-      method: (f.getAttribute("method") || "get").toLowerCase(),
+      action: action,
+      method: method.toLowerCase(),
       id: f.id || "",
       selector: generateSelector(f),
+      submit_selector: submit ? generateSelector(submit) : "",
+      synthetic: Boolean(synthetic),
       visible: isVisible(f),
       enabled: isEnabled(f),
       in_active_modal: inActiveModal(f),
       fields: Array.prototype.map.call(fieldEls, describeField),
     };
-  });
+  };
+
+  const semanticForms = Array.from(document.querySelectorAll("form, [role='form']"))
+    .filter((el) => el.tagName.toLowerCase() === "form" || !el.closest("form"));
+  const claimedFields = new Set();
+  for (const form of semanticForms) {
+    form.querySelectorAll(fieldSelector).forEach((field) => claimedFields.add(field));
+  }
+  const inferredContainers = [];
+  const seenContainers = new Set();
+  const unclaimedFields = Array.from(document.querySelectorAll(fieldSelector)).filter(
+    (field) => !claimedFields.has(field) && isVisible(field)
+  );
+  for (const field of unclaimedFields) {
+    let node = field.parentElement;
+    let depth = 0;
+    let inferred = false;
+    while (node && node !== document.body && depth < 7) {
+      const controls = node.querySelectorAll(fieldSelector);
+      const actionSelector = node.matches("[role='form'], [role='search']")
+        ? syntheticActionSelector + ", " + genericActionSelector
+        : syntheticActionSelector;
+      const actions = Array.from(node.querySelectorAll(actionSelector))
+        .filter((candidate) => isEnabled(candidate));
+      const depthFrom = (descendant, ancestor) => {
+        let current = descendant;
+        let distance = 0;
+        while (current && current !== ancestor && distance <= 4) {
+          current = current.parentElement;
+          distance += 1;
+        }
+        return current === ancestor ? distance : 99;
+      };
+      const tightlyAssociatedAction = actions.find(
+        (action) => (
+          depthFrom(field, node) <= 2 &&
+          depthFrom(action, node) <= 2 &&
+          Boolean(field.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING)
+        )
+      );
+      if (controls.length && tightlyAssociatedAction && actions.length <= 3) {
+        if (!seenContainers.has(node)) {
+          seenContainers.add(node);
+          inferredContainers.push(node);
+        }
+        inferred = true;
+        break;
+      }
+      node = node.parentElement;
+      depth += 1;
+    }
+    // Reactive framework controls often have no form/button semantics. Probe
+    // the field itself: fill/change (and Enter for one-line controls) can still
+    // reveal its request, without guessing which nearby button is an action.
+    if (!inferred && !seenContainers.has(field)) {
+      seenContainers.add(field);
+      inferredContainers.push(field);
+    }
+  }
+  const forms = [
+    ...semanticForms.map((form) => formDescriptor(form, false)),
+    ...inferredContainers.map((container) => formDescriptor(container, true)),
+  ].filter((form) => form.fields.length > 0);
 
   // ---- buttons + button-like elements -----------------------------------
   const buttonEls = document.querySelectorAll(
@@ -379,12 +545,9 @@ DOM_EXTRACT_JS = r"""
   });
 
   // ---- standalone inputs (not necessarily inside a <form>) ---------------
-  const inputEls = document.querySelectorAll("input, select, textarea");
+  const inputEls = document.querySelectorAll(fieldSelector);
   const inputs = Array.prototype.map.call(inputEls, (el) => {
     const field = describeField(el);
-    field.selector = generateSelector(el);
-    field.visible = isVisible(el);
-    field.enabled = isEnabled(el);
     field.in_active_modal = inActiveModal(el);
     return field;
   });
@@ -484,6 +647,8 @@ def parse_forms(raw: dict, action_base: str = "") -> list[FormSpec]:
                 method=(fr.get("method", "get") or "get").lower(),
                 fields=list(fr.get("fields", []) or []),
                 ui_selector=selector,
+                submit_selector=str(fr.get("submit_selector") or ""),
+                synthetic=bool(fr.get("synthetic")),
             )
         )
     return specs

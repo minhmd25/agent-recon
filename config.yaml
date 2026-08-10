@@ -4,7 +4,7 @@
 # Experimental mode: full-feature by default. Everything below is OPTIONAL — the
 # only required field is target_url. Uncomment to tighten behavior.
 
-target_url: "http://localhost:3000/#/"
+target_url: "https://artificialanalysis.ai"
 
 headless: false             # set false to watch the browser
 # nav_timeout_ms: 15000
@@ -51,18 +51,17 @@ auth:
   # password_field: "password"
 
 llm:
-  enabled: false             # false => deterministic crawl only (0 token)
-  provider: "anthropic"     # any Anthropic-compatible endpoint (incl. relays)
-  model: "claude-opus-4-8"  # for a relay, use the model id exposed by that relay
-  # Custom endpoint (relay). The model talks to this URL. Leave null to use the
-  # official Anthropic API, or set base_url here. base_url_env is the NAME of an
-  # env var to read the URL from (NOT the URL itself).
-  base_url: null
-  base_url_env: "ANTHROPIC_BASE_URL"
-  # Auth: "auto" reads x-api-key from api_key_env, else a bearer token from
-  # auth_token_env. Most relays want "bearer".
-  auth_style: "auto"        # auto | x-api-key | bearer
-  api_key_env: "ANTHROPIC_API_KEY"
-  auth_token_env: "ANTHROPIC_AUTH_TOKEN"
-  max_tokens_per_call: 1024
+  enabled: true
+  provider: "openai-compatible"
+  model: "cx/gpt-5.6-luna"
+  base_url: "http://localhost:20128/v1"
+  auth_style: "bearer"
+  api_key_env: "RECON_LLM_API_KEY"
+  api_key_file: ".env.recon"  # local, chmod 0600, ignored by git
+  max_tokens_per_call: 4096
+  request_timeout_seconds: 60
+  max_retries: 2
+  max_form_repair_attempts: 2
+  max_js_enrichment_calls: 5
+  max_js_enrichment_seconds: 30
   form_field_threshold: 3   # forms with more fields than this -> LLM fill

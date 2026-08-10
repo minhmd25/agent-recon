@@ -56,6 +56,23 @@ _RE_METHOD_OPTION = re.compile(
     re.IGNORECASE,
 )
 
+_RE_UNRESOLVED_REQUEST = re.compile(
+    r"(?:\bfetch\s*\(\s*(?!['\"`])|"
+    r"\bfetch\s*\(\s*['\"`][^'\"`]{1,160}['\"`]\s*\+|"
+    r"\bfetch\s*\(\s*`[^`]{0,200}\$\{|"
+    r"\.open\s*\(\s*['\"](?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]\s*,\s*(?!['\"`])|"
+    r"\.(?:get|post|put|patch|delete|head|options)\s*\(\s*(?!['\"`]))",
+    re.IGNORECASE,
+)
+
+_RE_STRONG_REQUEST_EVIDENCE = re.compile(
+    r"(?:\bfetch\s*\(|"
+    r"\.open\s*\(\s*['\"](?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]|"
+    r"\b(?:axios|https?|api|client|request)[A-Za-z0-9_$]*\s*\.\s*"
+    r"(?:get|post|put|patch|delete|head|options)\s*\()",
+    re.IGNORECASE,
+)
+
 # Lowercased file extensions that mark a static asset path rather than an API
 # endpoint — we drop these to keep the endpoint list signal-rich.
 _ASSET_EXT = (
@@ -217,6 +234,11 @@ def regex_extract_absolute_urls(js_text: str) -> list[str]:
     return found
 
 
+def has_unresolved_request_construction(js_text: str) -> bool:
+    """Whether request syntax exists that literal regex extraction cannot resolve."""
+    return bool(js_text and _RE_UNRESOLVED_REQUEST.search(js_text))
+
+
 async def llm_extract_endpoints(js_chunk: str, client: LLMClient) -> list[str]:
     """LLM pass for hard/minified bundles the regex can't crack.
 
@@ -227,11 +249,12 @@ async def llm_extract_endpoints(js_chunk: str, client: LLMClient) -> list[str]:
         return []
 
     system = (
-        "You extract API endpoint paths from a JavaScript bundle during an "
-        "authorized recon scan. Reconstruct paths that are built by string "
-        "concatenation, template literals, or minified route tables. Return "
-        "absolute paths (starting with '/'); ignore static assets "
-        "(.js/.css/images) and fully-qualified third-party URLs."
+        "You extract only HTTP API request targets from JavaScript during an "
+        "authorized recon scan. Reconstruct paths built by concatenation or "
+        "template literals. For every result, copy a short exact source substring "
+        "that proves the value is used by fetch/XHR/an HTTP client. Do not return "
+        "UI routes, route tables, archive/file entries, static assets, or paths "
+        "without exact request-call evidence."
     )
     user = f"JavaScript chunk:\n{js_chunk}"
 
@@ -240,8 +263,20 @@ async def llm_extract_endpoints(js_chunk: str, client: LLMClient) -> list[str]:
         "properties": {
             "endpoints": {
                 "type": "array",
-                "items": {"type": "string"},
-                "description": "Absolute API paths found in the chunk.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "method": {"type": "string"},
+                        "evidence": {
+                            "type": "string",
+                            "description": "Exact substring copied from the chunk.",
+                        },
+                    },
+                    "required": ["path", "method", "evidence"],
+                    "additionalProperties": False,
+                },
+                "description": "API paths with exact request-call evidence.",
             }
         },
         "required": ["endpoints"],
@@ -258,8 +293,24 @@ async def llm_extract_endpoints(js_chunk: str, client: LLMClient) -> list[str]:
     seen: set[str] = set()
     ordered: list[str] = []
     for item in raw:
-        path = str(item).strip()
-        if path and _acceptable(path) and path not in seen:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        evidence = str(item.get("evidence") or "").strip()
+        literal_segments = [
+            segment for segment in path.split("/")
+            if len(segment) >= 3 and not segment.startswith(":")
+            and not (segment.startswith("{") and segment.endswith("}"))
+        ]
+        if (
+            not evidence
+            or len(evidence) > 500
+            or evidence not in js_chunk
+            or not _RE_STRONG_REQUEST_EVIDENCE.search(evidence)
+            or not any(segment in evidence for segment in literal_segments)
+        ):
+            continue
+        if path and _acceptable(path, allow_generic=True) and path not in seen:
             seen.add(path)
             ordered.append(path)
     return ordered

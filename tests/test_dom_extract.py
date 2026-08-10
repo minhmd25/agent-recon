@@ -3,7 +3,7 @@
 import pytest
 from playwright.async_api import async_playwright
 
-from recon_agent.browser.dom_extract import extract_interactions
+from recon_agent.browser.dom_extract import extract_interactions, parse_forms
 
 
 @pytest.mark.asyncio
@@ -96,5 +96,153 @@ async def test_extract_interactions_scopes_semantic_and_visual_modals():
             assert buttons["#tab"]["is_navigation_control"] is True
             assert buttons["#language"]["global_control"] is True
             assert raw["auth_surface"] is True
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_extracts_constrained_id_only_and_synthetic_form_controls():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        try:
+            await page.set_content(
+                """
+                <form id="native" action="/api/profile" method="post">
+                  <label for="code">Invite code</label>
+                  <input id="code" required pattern="[A-Z]{3}-[0-9]{4}"
+                         minlength="8" maxlength="8" autocomplete="one-time-code">
+                  <select name="role" required>
+                    <option value="" disabled selected>Choose</option>
+                    <option value="reader">Reader</option>
+                  </select>
+                  <button type="submit">Save</button>
+                </form>
+                <input form="native" name="outside" type="email">
+                <section id="react-surface">
+                  <div id="nickname" role="textbox" contenteditable="true"></div>
+                  <button type="button" data-action="continue">Continue</button>
+                </section>
+                """
+            )
+
+            raw = await extract_interactions(page)
+            forms = parse_forms(raw, "https://example.test/settings")
+
+            native = next(form for form in forms if form.ui_selector == "#native")
+            code = next(field for field in native.fields if field["id"] == "code")
+            assert native.action == "https://example.test/api/profile"
+            assert native.synthetic is False
+            assert code["selector"] == "#code"
+            assert code["type"] == "text"
+            assert code["label"] == "Invite code"
+            assert code["pattern"] == "[A-Z]{3}-[0-9]{4}"
+            assert code["minlength"] == "8"
+            assert any(field["name"] == "outside" for field in native.fields)
+            role = next(field for field in native.fields if field["name"] == "role")
+            assert role["options"][0]["disabled"] is True
+
+            synthetic = next(form for form in forms if form.ui_selector == "#react-surface")
+            assert synthetic.synthetic is True
+            assert synthetic.method == "unknown"
+            assert synthetic.fields[0]["selector"] == "#nickname"
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_distant_unrelated_button_is_not_used_as_synthetic_submit():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        try:
+            await page.set_content(
+                """
+                <main id="large-widget">
+                  <div><div><div><input id="filter" placeholder="Filter"></div></div></div>
+                  <button type="button">Unrelated chart action</button>
+                </main>
+                """
+            )
+            raw = await extract_interactions(page)
+            synthetic = [item for item in raw["forms"] if item["synthetic"]]
+            assert len(synthetic) == 1
+            assert synthetic[0]["selector"] == "#filter"
+            assert synthetic[0]["submit_selector"] == ""
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_native_form_prefers_explicit_submit_over_earlier_social_button():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        try:
+            await page.set_content(
+                """
+                <form id="auth">
+                  <button id="social" type="button" role="button">Social</button>
+                  <input name="email" type="email">
+                  <button id="email-submit" type="submit">Continue</button>
+                </form>
+                """
+            )
+            raw = await extract_interactions(page)
+            form = next(item for item in raw["forms"] if item["selector"] == "#auth")
+            assert form["submit_selector"] == "#email-submit"
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_button_combobox_joins_existing_synthetic_form_but_not_standalone():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        try:
+            await page.set_content(
+                """
+                <section id="prompt-form">
+                  <textarea id="prompt"></textarea>
+                  <button id="model" type="button" role="combobox"
+                          aria-controls="models" aria-expanded="false">Model</button>
+                  <button id="run" type="button" data-action="run">Run</button>
+                </section>
+                <section id="chart-only">
+                  <button id="chart" type="button" role="combobox"
+                          aria-expanded="false">Metric</button>
+                </section>
+                """
+            )
+            raw = await extract_interactions(page)
+            form = next(item for item in raw["forms"] if item["selector"] == "#prompt-form")
+            fields = {field["selector"]: field for field in form["fields"]}
+            assert fields["#model"]["type"] == "combobox"
+            assert fields["#model"]["aria_controls"] == "models"
+            assert not any(item["selector"] == "#chart-only" for item in raw["forms"])
+        finally:
+            await browser.close()
+
+
+@pytest.mark.asyncio
+async def test_disclosure_button_before_field_is_not_a_submit_action():
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page()
+        try:
+            await page.set_content(
+                """
+                <section id="editor">
+                  <button type="button">Optional details</button>
+                  <textarea id="description"></textarea>
+                </section>
+                """
+            )
+            raw = await extract_interactions(page)
+            synthetic = [item for item in raw["forms"] if item["synthetic"]]
+            assert len(synthetic) == 1
+            assert synthetic[0]["selector"] == "#description"
+            assert synthetic[0]["submit_selector"] == ""
         finally:
             await browser.close()

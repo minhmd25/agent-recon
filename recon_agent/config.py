@@ -160,13 +160,7 @@ class BudgetConfig(BaseModel):
 
 
 class LLMConfig(BaseModel):
-    """LLM provider settings. Provider-agnostic; Anthropic is the default.
-
-    Works with any Anthropic-compatible endpoint (the official API, or a local
-    relay like http://localhost:20128/v1). Point `base_url` at the relay and set
-    `auth_style` to "bearer" if it expects `Authorization: Bearer <token>`
-    instead of the official `x-api-key` header.
-    """
+    """LLM provider, transport, credential, and retry settings."""
 
     enabled: bool = True              # --no-llm sets this False
     provider: str = "anthropic"
@@ -176,11 +170,19 @@ class LLMConfig(BaseModel):
     base_url: str | None = None
     base_url_env: str = "ANTHROPIC_BASE_URL"
     api_key_env: str = "ANTHROPIC_API_KEY"
+    # Optional local secret file. It may contain the raw token or a dotenv line
+    # matching api_key_env. Keep it gitignored and mode 0600.
+    api_key_file: str | None = None
     # Relays commonly use a bearer token under ANTHROPIC_AUTH_TOKEN. "auto" reads
     # x-api-key from api_key_env, falling back to a bearer token from auth_token_env.
     auth_style: str = "auto"          # auto | x-api-key | bearer
     auth_token_env: str = "ANTHROPIC_AUTH_TOKEN"
     max_tokens_per_call: int = 1024
+    request_timeout_seconds: float = Field(default=60.0, gt=0)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    max_form_repair_attempts: int = Field(default=2, ge=0, le=3)
+    max_js_enrichment_calls: int = Field(default=5, ge=0, le=20)
+    max_js_enrichment_seconds: float = Field(default=30.0, ge=0)
     # Gating heuristic threshold: forms with more fields than this need the LLM.
     form_field_threshold: int = 3
 

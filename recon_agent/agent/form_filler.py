@@ -27,7 +27,32 @@ _TYPE_DEFAULTS: dict[str, str] = {
     "tel": "0900000000",
     "url": "https://example.com",
     "date": "2024-01-01",
+    "datetime-local": "2024-01-01T12:00",
+    "month": "2024-01",
+    "week": "2024-W01",
+    "time": "12:00",
+    "color": "#336699",
+    "range": "1",
+    "contenteditable": "test",
+    "textbox": "test",
     "text": "test",
+}
+
+_AUTOCOMPLETE_DEFAULTS: dict[str, str] = {
+    "email": "test@example.com",
+    "username": "testuser",
+    "name": "Test User",
+    "given-name": "Test",
+    "family-name": "User",
+    "tel": "0900000000",
+    "url": "https://example.com",
+    "postal-code": "10000",
+    "current-password": "Passw0rd!23",
+    "new-password": "Passw0rd!23",
+    "one-time-code": "123456",
+    "organization": "Example Research",
+    "street-address": "123 Test Street",
+    "country": "VN",
 }
 
 # Substring hints in a field's name/id/placeholder -> value, used when the bare
@@ -53,15 +78,80 @@ _NAME_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _field_name(field: dict) -> str:
-    """The usable identifier for a field — prefer name, fall back to id."""
-    return field.get("name") or field.get("id") or ""
+def field_key(field: dict) -> str:
+    """Stable key used between extraction, LLM output, and browser controls."""
+    return field.get("name") or field.get("id") or field.get("selector") or ""
+
+
+def field_is_fillable(field: dict) -> bool:
+    """Whether changing this field is meaningful and browser-supported."""
+    ftype = str(field.get("type") or "").lower()
+    if field.get("disabled") or field.get("readonly"):
+        return False
+    return ftype not in {
+        "hidden", "submit", "button", "reset", "image",
+    }
+
+
+def form_value_signature(form: FormSpec) -> tuple:
+    """Hashable constraint signature for safely reusing generated test values."""
+    fields = []
+    for field in form.fields:
+        key = field_key(field)
+        if not key or not field_is_fillable(field):
+            continue
+        options = tuple(
+            (
+                str(item.get("value") or ""),
+                bool(item.get("disabled")),
+            )
+            if isinstance(item, dict)
+            else (str(item), False)
+            for item in (field.get("options") or [])
+        )
+        fields.append(
+            (
+                key,
+                str(field.get("tag") or ""),
+                str(field.get("type") or ""),
+                str(field.get("label") or ""),
+                str(field.get("placeholder") or ""),
+                str(field.get("autocomplete") or ""),
+                bool(field.get("required")),
+                *(str(field.get(name) or "") for name in (
+                    "pattern", "min", "max", "step", "minlength", "maxlength", "accept"
+                )),
+                options,
+            )
+        )
+    return tuple(fields)
+
+
+def _bounded_text(value: str, field: dict) -> str:
+    try:
+        minimum = max(0, int(field.get("minlength") or 0))
+    except (TypeError, ValueError):
+        minimum = 0
+    try:
+        maximum = int(field.get("maxlength") or 0)
+    except (TypeError, ValueError):
+        maximum = 0
+    if minimum and len(value) < minimum:
+        value = (value + "x" * minimum)[:minimum]
+    if maximum > 0:
+        value = value[:maximum]
+    return value
 
 
 def _heuristic_value(field: dict) -> str:
     """Best-effort deterministic value for a single field (zero tokens)."""
     tag = (field.get("tag") or "").lower()
     ftype = (field.get("type") or "").lower()
+
+    autocomplete = str(field.get("autocomplete") or "").lower().split()
+    for token in reversed(autocomplete):
+        if token in _AUTOCOMPLETE_DEFAULTS:
+            return _bounded_text(_AUTOCOMPLETE_DEFAULTS[token], field)
 
     # <select> / radio-like: pick the first declared option if any.
     options = field.get("options")
@@ -73,7 +163,8 @@ def _heuristic_value(field: dict) -> str:
                 (
                     item
                     for item in options
-                    if (item.get("value") if isinstance(item, dict) else item)
+                    if not (isinstance(item, dict) and item.get("disabled"))
+                    and (item.get("value") if isinstance(item, dict) else item)
                     not in {None, ""}
                 ),
                 options[0],
@@ -90,22 +181,34 @@ def _heuristic_value(field: dict) -> str:
     if ftype == "radio":
         return str(field.get("value") or "on")
 
+    if ftype in {"number", "range"}:
+        raw = field.get("min")
+        try:
+            value = float(raw) if raw not in {None, ""} else 1
+            maximum = field.get("max")
+            if maximum not in {None, ""}:
+                value = min(value, float(maximum))
+            return str(int(value)) if float(value).is_integer() else str(value)
+        except (TypeError, ValueError):
+            return "1"
+
     # Direct type match wins first.
     if ftype in _TYPE_DEFAULTS:
-        return _TYPE_DEFAULTS[ftype]
+        return _bounded_text(_TYPE_DEFAULTS[ftype], field)
 
     # Otherwise sniff the name/id/placeholder for a hint.
     haystack = " ".join(
-        str(field.get(k, "")) for k in ("name", "id", "placeholder")
+        str(field.get(k, ""))
+        for k in ("name", "id", "label", "placeholder", "autocomplete", "inputmode")
     ).lower()
     for needle, value in _NAME_HINTS:
         if needle in haystack:
-            return value
+            return _bounded_text(value, field)
 
     # textarea / unknown text input -> generic filler.
     if tag == "textarea":
-        return "test"
-    return "test"
+        return _bounded_text("test", field)
+    return _bounded_text("test", field)
 
 
 async def fill_form(form: FormSpec, client: LLMClient, threshold: int) -> dict[str, str]:
@@ -123,8 +226,8 @@ async def fill_form(form: FormSpec, client: LLMClient, threshold: int) -> dict[s
     # ---- heuristic pass (every named field) ---------------------------------
     values: dict[str, str] = {}
     for field in form.fields:
-        name = _field_name(field)
-        if not name:
+        name = field_key(field)
+        if not name or not field_is_fillable(field):
             continue
         values[name] = _heuristic_value(field)
 
@@ -137,7 +240,7 @@ async def fill_form(form: FormSpec, client: LLMClient, threshold: int) -> dict[s
 
     # ---- agent pass (only when warranted and possible) ----------------------
     if client.enabled and gating.needs_agent_for_form(form, threshold):
-        llm_values = await _llm_fill(form, client)
+        llm_values = await _llm_fill(form, client, current_values=values)
         if llm_values:
             # Model answers override heuristics for the fields it addressed.
             for name, value in llm_values.items():
@@ -148,20 +251,50 @@ async def fill_form(form: FormSpec, client: LLMClient, threshold: int) -> dict[s
     return values
 
 
-async def _llm_fill(form: FormSpec, client: LLMClient) -> dict[str, str] | None:
+async def refine_form_values(
+    form: FormSpec,
+    current_values: dict[str, str],
+    validation_errors: list[dict],
+    client: LLMClient,
+) -> dict[str, str] | None:
+    """Repair browser-rejected values from structured constraint evidence."""
+    if not client.enabled or not validation_errors:
+        return None
+    return await _llm_fill(
+        form,
+        client,
+        current_values=current_values,
+        validation_errors=validation_errors,
+    )
+
+
+async def _llm_fill(
+    form: FormSpec,
+    client: LLMClient,
+    *,
+    current_values: dict[str, str] | None = None,
+    validation_errors: list[dict] | None = None,
+) -> dict[str, str] | None:
     """Ask the model for values for the form's fields (structured output)."""
     # Compact, structured description of the form — never raw DOM (plan §0.4).
     field_lines = []
     for field in form.fields:
-        name = _field_name(field)
-        if not name:
+        name = field_key(field)
+        if not name or not field_is_fillable(field):
             continue
         descriptor = {
-            "name": name,
+            "key": name,
             "type": field.get("type") or field.get("tag") or "text",
+            "label": field.get("label") or "",
             "placeholder": field.get("placeholder") or "",
+            "autocomplete": field.get("autocomplete") or "",
             "required": bool(field.get("required")),
         }
+        for constraint in (
+            "pattern", "min", "max", "step", "minlength", "maxlength", "accept"
+        ):
+            if field.get(constraint) not in {None, ""}:
+                descriptor[constraint] = field[constraint]
         opts = field.get("options")
         if opts:
             descriptor["options"] = opts
@@ -176,16 +309,23 @@ async def _llm_fill(form: FormSpec, client: LLMClient) -> dict[str, str] | None:
     user = (
         "Return a value for every field below. Form action="
         f"{form.action!r} method={form.method!r}.\n"
-        f"Fields: {field_lines}"
+        f"Fields: {field_lines}.\n"
+        f"Current values: {current_values or {}}.\n"
+        f"Browser validation errors: {validation_errors or []}. "
+        "When errors are present, repair them. Keep valid current values where possible."
     )
-    # Schema mirrors the field set: an object of name -> string value.
+    field_keys = list(dict.fromkeys(item["key"] for item in field_lines))
     schema = {
         "type": "object",
         "properties": {
             "values": {
                 "type": "object",
                 "description": "Mapping of field name to its filled value.",
-                "additionalProperties": {"type": "string"},
+                "properties": {
+                    key: {"type": "string"} for key in field_keys
+                },
+                "required": field_keys,
+                "additionalProperties": False,
             }
         },
         "required": ["values"],

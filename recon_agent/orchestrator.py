@@ -22,11 +22,18 @@ from hashlib import sha256
 from urllib.parse import urljoin, urlsplit
 
 from .agent.auth_classifier import classify_auth
-from .agent.classifier import classify_endpoints
+from .agent.classifier import enrich_endpoints
 from .agent.client import LLMClient
-from .agent.form_filler import fill_form
+from .agent.form_filler import (
+    field_is_fillable,
+    field_key,
+    fill_form,
+    form_value_signature,
+    refine_form_values,
+)
 from .agent.gating import classify_side_effect
 from .agent.js_extractor import (
+    has_unresolved_request_construction,
     llm_extract_endpoints,
     regex_extract_absolute_urls,
     regex_extract_endpoints,
@@ -95,6 +102,13 @@ class ReconOrchestrator:
         self._scanned_script_urls: set[str] = set()
         self._scanned_inline_hashes: set[str] = set()
         self._handled_form_submissions: set[str] = set()
+        self._form_value_cache: dict[tuple, dict[str, str]] = {}
+        self._llm_js_calls = 0
+        self._llm_js_started_monotonic: float | None = None
+        self._llm_enriched_endpoints = 0
+        self._base_visible_text = ""
+        self._base_auth_surface = False
+        self._auth_classification: dict | None = None
         self._discovered_seeds: list[str] = []
         # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
         # authenticated area is explored, not just the public entry point.
@@ -220,6 +234,22 @@ class ReconOrchestrator:
             log.warning("phase 1: target blocked by robots.txt: %s", self.config.target_url)
             return
         await self.engine.goto(self.config.target_url)
+        try:
+            base_snapshot = await self.engine.page.evaluate(
+                """() => ({
+                  text: document.body ? document.body.innerText.slice(0, 500) : '',
+                  authSurface: Boolean(document.querySelector(
+                    "input[type='password'], input[autocomplete='current-password'], " +
+                    "input[autocomplete='one-time-code']"
+                  ))
+                })"""
+            )
+            if isinstance(base_snapshot, dict):
+                self._base_visible_text = str(base_snapshot.get("text") or "")
+                self._base_auth_surface = bool(base_snapshot.get("authSurface"))
+        except Exception:
+            self._base_visible_text = ""
+            self._base_auth_surface = False
 
         # Probe common discovery documents, but only record responses whose
         # content validates. Many SPAs return their index HTML with 200 for every
@@ -451,11 +481,27 @@ class ReconOrchestrator:
                     and not is_known_navigation(endpoint_url)
                 ):
                     self.store.add_api("GET", endpoint_url, source="js_bundle")
-            # hard/minified bundles -> LLM (Phase-3-style, but cheap & local here)
-            if self.llm.enabled and not self.llm.budget_exceeded() and len(text) > 2000:
+            # LLM is reserved for request expressions the deterministic parser
+            # can prove are unresolved. A shared call/wall budget spans both the
+            # initial and lazy-bundle passes.
+            if self._llm_js_started_monotonic is None:
+                self._llm_js_started_monotonic = time.monotonic()
+            llm_js_seconds = self.config.llm.max_js_enrichment_seconds
+            within_llm_js_time = (
+                llm_js_seconds <= 0
+                or time.monotonic() - self._llm_js_started_monotonic < llm_js_seconds
+            )
+            if (
+                self.llm.enabled
+                and not self.llm.budget_exceeded()
+                and self._llm_js_calls < self.config.llm.max_js_enrichment_calls
+                and within_llm_js_time
+                and has_unresolved_request_construction(text)
+            ):
+                self._llm_js_calls += 1
                 for ep in await llm_extract_endpoints(text[:_MAX_LLM_JS_CHARS], self.llm):
                     full = urljoin(self.config.target_url, ep)
-                    if self.scope.in_scope(full):
+                    if self.scope.in_scope(full) and not is_known_navigation(full):
                         self.store.add_api("GET", full, source="js_bundle")
 
     # --- Phase 2: aggressive crawl ------------------------------------------
@@ -495,6 +541,9 @@ class ReconOrchestrator:
             state_graph = getattr(navigator, "state_graph", None)
             if state_graph is not None:
                 self._state_graph_export = state_graph.export()
+                for node in self._state_graph_export.get("nodes", []):
+                    if node.get("url"):
+                        self.store.mark_navigation_url(str(node["url"]))
             if navigator.stop_reason:
                 self._crawl_stop_reason = navigator.stop_reason
         # A second pass picks up lazy chunks observed while routes/buttons/forms
@@ -549,10 +598,20 @@ class ReconOrchestrator:
             return
 
         # fill (heuristic + LLM if gating says so)
-        values = await fill_form(form, self.llm, self.config.llm.form_field_threshold)
+        value_signature = form_value_signature(form)
+        cached_values = self._form_value_cache.get(value_signature)
+        if cached_values is not None:
+            values = dict(cached_values)
+            form.filled_by = "cache"
+        else:
+            values = await fill_form(
+                form, self.llm, self.config.llm.form_field_threshold
+            )
         log.info("form submit: %s %s (%d fields, filled_by=%s)",
                  form.method.upper(), form.action, len(values), form.filled_by)
         await self._submit_form(form, values)
+        if value_signature and form.filled_by == "llm":
+            self._form_value_cache[value_signature] = dict(values)
 
     @staticmethod
     def _is_login_form(form) -> bool:
@@ -564,39 +623,74 @@ class ReconOrchestrator:
     async def _submit_form(self, form, values: dict) -> None:
         page = self.engine.page
         await self.rate.acquire()
+        observed_requests: list[str] = []
+        listener_attached = False
+
+        def record_request(request) -> None:
+            observed_requests.append(request.url)
+
         try:
             form_element = (
                 await page.query_selector(form.ui_selector) if form.ui_selector else None
             )
 
-            async def find_control(selector: str):
-                if form_element is not None:
-                    return await form_element.query_selector(selector)
-                return await page.query_selector(selector)
+            async def query_control(selector: str, *, page_first: bool = False):
+                if not selector:
+                    return None
+                roots = (page, form_element) if page_first else (form_element, page)
+                for root in roots:
+                    if root is None:
+                        continue
+                    try:
+                        found = await root.query_selector(selector)
+                    except Exception:
+                        found = None
+                    if found is not None:
+                        return found
+                return None
 
-            # Use control-specific Playwright operations. fill() is invalid for
-            # checkbox/radio/select/file inputs and silently skipping those can
-            # leave required forms unsubmitted.
-            for name, value in values.items():
-                escaped_name = str(name).replace("\\", "\\\\").replace('"', '\\"')
-                selector = f'[name="{escaped_name}"]'
-                try:
-                    field = next(
-                        (item for item in form.fields if item.get("name") == name), {}
+            async def control_for(field: dict, value: str = ""):
+                name = str(field.get("name") or "")
+                field_type = str(field.get("type") or "").lower()
+                if field_type == "radio" and name:
+                    escaped_name = name.replace("\\", "\\\\").replace('"', '\\"')
+                    escaped_value = str(value).replace("\\", "\\\\").replace('"', '\\"')
+                    selected = await query_control(
+                        f'[name="{escaped_name}"][value="{escaped_value}"]'
                     )
-                    field_type = str(field.get("type", "")).lower()
-                    tag = str(field.get("tag", "")).lower()
+                    if selected is not None:
+                        return selected
+                selector = str(field.get("selector") or "")
+                if selector:
+                    return await query_control(selector, page_first=True)
+                if name:
+                    escaped_name = name.replace("\\", "\\\\").replace('"', '\\"')
+                    return await query_control(f'[name="{escaped_name}"]')
+                field_id = str(field.get("id") or "")
+                if field_id:
+                    escaped_id = field_id.replace("\\", "\\\\").replace('"', '\\"')
+                    return await query_control(f'[id="{escaped_id}"]', page_first=True)
+                return None
 
-                    if field_type == "radio":
-                        escaped_value = str(value).replace("\\", "\\\\").replace('"', '\\"')
-                        el = await find_control(selector + f'[value="{escaped_value}"]')
+            async def apply_values(candidate_values: dict[str, str]) -> None:
+                fields_by_key = {
+                    field_key(field): field
+                    for field in form.fields
+                    if field_key(field) and field_is_fillable(field)
+                }
+                for key, value in candidate_values.items():
+                    field = fields_by_key.get(key)
+                    if field is None:
+                        continue
+                    try:
+                        field_type = str(field.get("type", "")).lower()
+                        tag = str(field.get("tag", "")).lower()
+                        el = await control_for(field, str(value))
                         if el is None:
-                            el = await find_control(selector)
-                        if el:
+                            continue
+                        if field_type == "radio":
                             await el.check()
-                    elif field_type == "checkbox":
-                        el = await find_control(selector)
-                        if el:
+                        elif field_type == "checkbox":
                             checked = str(value).strip().lower() not in {
                                 "", "0", "false", "off", "no", "none",
                             }
@@ -604,13 +698,41 @@ class ReconOrchestrator:
                                 await el.check()
                             else:
                                 await el.uncheck()
-                    elif tag == "select" or field_type == "select":
-                        el = await find_control(selector)
-                        if el:
-                            await el.select_option(str(value))
-                    elif field_type == "file":
-                        el = await find_control(selector)
-                        if el:
+                        elif field_type == "combobox" and tag != "select":
+                            # ARIA comboboxes are commonly buttons controlling a
+                            # portalled listbox. Pick the first enabled option;
+                            # if the popup is not addressable, use its standard
+                            # keyboard interaction contract.
+                            await el.click()
+                            controlled_id = str(field.get("aria_controls") or "")
+                            option = None
+                            if controlled_id:
+                                escaped = controlled_id.replace(
+                                    "\\", "\\\\"
+                                ).replace('"', '\\"')
+                                option = await query_control(
+                                    f'[id="{escaped}"] [role="option"]:not([aria-disabled="true"])',
+                                    page_first=True,
+                                )
+                            if option is None:
+                                option = await query_control(
+                                    '[role="listbox"] [role="option"]:'
+                                    'not([aria-disabled="true"])',
+                                    page_first=True,
+                                )
+                            if option is not None:
+                                await option.click()
+                            else:
+                                await el.press("ArrowDown")
+                                await el.press("Enter")
+                        elif tag == "select" or field_type == "select":
+                            try:
+                                await el.select_option(str(value))
+                            except Exception:
+                                # ARIA/custom comboboxes are often editable rather
+                                # than native <select> elements.
+                                await el.fill(str(value))
+                        elif field_type == "file":
                             await el.set_input_files(
                                 {
                                     "name": "recon-upload.txt",
@@ -618,31 +740,140 @@ class ReconOrchestrator:
                                     "buffer": b"authorized recon test upload\n",
                                 }
                             )
-                    else:
-                        el = await find_control(selector)
-                        if el:
+                        else:
                             await el.fill(str(value))
-                except Exception:
-                    continue
+                    except Exception:
+                        continue
 
-            observed_requests: list[str] = []
+            async def validation_errors() -> list[dict]:
+                errors: list[dict] = []
+                for field in form.fields:
+                    key = field_key(field)
+                    if not key or not field_is_fillable(field):
+                        continue
+                    el = await control_for(field, str(values.get(key, "")))
+                    evaluate = getattr(el, "evaluate", None) if el is not None else None
+                    if not callable(evaluate):
+                        continue
+                    try:
+                        result = await evaluate(
+                            """el => ({
+                              valid: !(el.willValidate) || el.validity.valid,
+                              message: el.validationMessage || '',
+                              value: ('value' in el ? el.value : el.textContent) || '',
+                              validity: el.validity ? {
+                                valueMissing: el.validity.valueMissing,
+                                typeMismatch: el.validity.typeMismatch,
+                                patternMismatch: el.validity.patternMismatch,
+                                tooShort: el.validity.tooShort,
+                                tooLong: el.validity.tooLong,
+                                rangeUnderflow: el.validity.rangeUnderflow,
+                                rangeOverflow: el.validity.rangeOverflow,
+                                stepMismatch: el.validity.stepMismatch,
+                                badInput: el.validity.badInput
+                              } : {}
+                            })"""
+                        )
+                    except Exception:
+                        continue
+                    if isinstance(result, dict) and not result.get("valid", True):
+                        errors.append(
+                            {
+                                "key": key,
+                                "message": str(result.get("message") or "invalid"),
+                                "value": str(result.get("value") or ""),
+                                "validity": result.get("validity") or {},
+                            }
+                        )
+                return errors
 
-            def record_request(request) -> None:
-                observed_requests.append(request.url)
-
+            # Observe before filling: modern search/filter controls frequently
+            # call the backend from input/change handlers and have no meaningful
+            # submit button at all.
             page.on("request", record_request)
-            try:
-                btn = await find_control(
-                    'button:not([type]), button[type="submit"], '
-                    'input[type="submit"], input[type="image"]'
+            listener_attached = True
+            await apply_values(values)
+            errors = await validation_errors()
+            for _ in range(self.config.llm.max_form_repair_attempts):
+                if not errors:
+                    break
+                repaired = await refine_form_values(form, values, errors, self.llm)
+                if not repaired:
+                    break
+                known_keys = {field_key(field) for field in form.fields}
+                values.update(
+                    {key: str(value) for key, value in repaired.items() if key in known_keys}
                 )
+                form.filled_by = "llm"
+                await apply_values(values)
+                errors = await validation_errors()
+
+            if errors:
+                keys = ", ".join(error["key"] for error in errors[:5])
+                form.skip_reason = f"client validation failed: {keys}"
+                self.store.log_action(
+                    ActionLog(
+                        kind="submit",
+                        target=form.key(),
+                        detail=form.action,
+                        performed=False,
+                        reason=form.skip_reason,
+                    )
+                )
+                return
+
+            submit_error: str | None = None
+            # If filling a synthetic form already produced traffic, that is the
+            # action we wanted to observe. Do not click a merely-nearby button.
+            if not (form.synthetic and observed_requests):
+                btn = await query_control(form.submit_selector, page_first=True)
+                if btn is None and not form.synthetic:
+                    btn = await query_control(
+                        'button:not([type]):not([disabled]), '
+                        'button[type="submit"]:not([disabled]), '
+                        'input[type="submit"]:not([disabled]), '
+                        'input[type="image"]:not([disabled]), '
+                        '[role="button"][aria-disabled="false"]'
+                    )
                 if btn:
-                    await btn.click(timeout=3000)
+                    try:
+                        await btn.click(timeout=3000)
+                    except Exception as exc:
+                        submit_error = type(exc).__name__
+                elif form.synthetic:
+                    # Enter is the browser-native commit gesture for standalone
+                    # one-line fields. Never do this for multiline controls.
+                    target = next(
+                        (
+                            field
+                            for field in form.fields
+                            if field_is_fillable(field)
+                            and str(field.get("tag") or "").lower()
+                            not in {"textarea"}
+                            and str(field.get("type") or "").lower()
+                            not in {"contenteditable"}
+                        ),
+                        None,
+                    )
+                    control = await control_for(target) if target else None
+                    press = getattr(control, "press", None) if control is not None else None
+                    if callable(press):
+                        try:
+                            await press("Enter")
+                        except Exception as exc:
+                            submit_error = type(exc).__name__
                 else:
-                    await page.keyboard.press("Enter")
-                await self.engine.wait_settled()
-            finally:
-                page.remove_listener("request", record_request)
+                    evaluate = getattr(form_element, "evaluate", None)
+                    if callable(evaluate):
+                        await evaluate(
+                            """form => {
+                              if (typeof form.requestSubmit === 'function') form.requestSubmit();
+                              else form.dispatchEvent(new Event('submit', {bubbles:true,cancelable:true}));
+                            }"""
+                        )
+                    else:
+                        await page.keyboard.press("Enter")
+            await self.engine.wait_settled()
 
             if observed_requests:
                 form.submitted = True
@@ -651,7 +882,11 @@ class ReconOrchestrator:
                     ActionLog(kind="submit", target=form.key(), detail=form.action)
                 )
             else:
-                form.skip_reason = "submit produced no network request"
+                form.skip_reason = (
+                    f"submit error: {submit_error}"
+                    if submit_error
+                    else "submit produced no network request"
+                )
                 self.store.log_action(
                     ActionLog(
                         kind="submit",
@@ -667,6 +902,12 @@ class ReconOrchestrator:
                 ActionLog(kind="submit", target=form.key(), detail=form.action,
                           performed=False, reason=form.skip_reason)
             )
+        finally:
+            if listener_attached:
+                try:
+                    page.remove_listener("request", record_request)
+                except Exception:
+                    pass
 
     # --- Phase 3: selective agent -------------------------------------------
 
@@ -675,30 +916,44 @@ class ReconOrchestrator:
             log.info("phase 3: skipped (LLM disabled)")
             return
         log.info("phase 3: LLM enrichment (%s)", self.config.llm.model)
-        # auth classification on the base page text
-        try:
-            text = await self.engine.page.evaluate(
-                "() => document.body ? document.body.innerText.slice(0, 500) : ''"
+        # Use the base-page snapshot. The browser may finish Phase 2 on an
+        # unrelated route, so reading it here would mislabel the target entry.
+        if self._base_visible_text and self._base_auth_surface:
+            self._auth_classification = await classify_auth(
+                self._base_visible_text, self.llm
             )
-            if text:
-                auth = await classify_auth(text, self.llm)
-                self.store.log_action(
-                    ActionLog(kind="navigate", target="auth-classify",
-                              detail=str(auth.get("type")))
+            self.store.log_action(
+                ActionLog(
+                    kind="navigate",
+                    target="auth-classify",
+                    detail=str(self._auth_classification.get("type")),
                 )
-        except Exception:
-            pass
+            )
+        elif self._base_visible_text:
+            self._auth_classification = {
+                "type": "none",
+                "fields": [],
+                "strategy": "no credential surface observed on the base page",
+            }
 
-        # classify all collected endpoints, write categories back
+        # Only semantic API inventory is enriched. Documents, navigations, and
+        # static assets keep their observed facts without spending LLM budget.
         if not self.llm.budget_exceeded():
-            mapping = await classify_endpoints(self.store.api_endpoints, self.llm)
+            actionable = [
+                ep
+                for ep in self.store.api_endpoints
+                if self.store.endpoint_kind(ep) in {"api", "candidate"}
+            ]
+            mapping = await enrich_endpoints(actionable, self.llm)
             applied = 0
-            for ep in self.store.api_endpoints:
+            for ep in actionable:
                 if ep.key() in mapping:
-                    ep.category = mapping[ep.key()]
+                    ep.enrichment = mapping[ep.key()]
+                    ep.category = ep.enrichment["category"]
                     applied += 1
-            log.info("phase 3 done: categorized %d/%d endpoints (%d LLM calls, %d tokens)",
-                     applied, len(self.store.api_endpoints), self.llm.calls,
+            self._llm_enriched_endpoints = applied
+            log.info("phase 3 done: enriched %d/%d actionable endpoints (%d LLM calls, %d tokens)",
+                     applied, len(actionable), self.llm.calls,
                      self.llm.tokens_used)
 
     # --- finish / report -----------------------------------------------------
@@ -708,6 +963,7 @@ class ReconOrchestrator:
 
     async def _finish(self) -> dict:
         await self.engine.stop()
+        await self.llm.close()
         meta = self._build_meta()
         export = {
             **self.store.export(),
@@ -762,4 +1018,10 @@ class ReconOrchestrator:
             "llm_enabled": self.llm.enabled,
             "llm_calls": self.llm.calls,
             "llm_tokens": self.llm.tokens_used,
+            "llm_request_attempts": self.llm.request_attempts,
+            "llm_failures": self.llm.failures,
+            "llm_last_error": self.llm.last_error,
+            "llm_js_enrichment_calls": self._llm_js_calls,
+            "llm_enriched_endpoints": self._llm_enriched_endpoints,
+            "auth_classification": self._auth_classification,
         }

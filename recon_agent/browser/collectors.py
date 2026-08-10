@@ -26,6 +26,24 @@ _INTERESTING = {"xhr", "fetch", "websocket", "eventsource", "document"}
 _BLOCKING_DOCUMENT_STATUSES = {403, 429, 503}
 
 
+def _semantic_resource_type(resource_type: str, headers: dict) -> str:
+    """Distinguish UI transport requests before a response is available."""
+    if resource_type not in {"fetch", "xhr"}:
+        return resource_type
+    normalized = {str(key).lower(): str(value).lower() for key, value in headers.items()}
+    accept = normalized.get("accept", "")
+    accepts_ui_payload = any(
+        media_type in accept
+        for media_type in ("text/html", "application/xhtml+xml", "text/x-component")
+    )
+    carries_router_state = any(
+        "router" in key and "state" in key for key in normalized
+    )
+    if accepts_ui_payload or carries_router_state:
+        return "navigation"
+    return resource_type
+
+
 def _param_names(
     url: str, post_data: str | None, content_type: str | None = None
 ) -> tuple[str, ...]:
@@ -169,10 +187,11 @@ class NetworkCollector:
             if rtype not in _INTERESTING:
                 return
             method = "WS" if rtype == "websocket" else request.method
+            semantic_type = _semantic_resource_type(rtype, request.headers)
             endpoint = self.store.add_api(
                 method,
                 url,
-                resource_type=rtype,
+                resource_type=semantic_type,
                 source="network",
                 param_names=_param_names(
                     url,
@@ -204,7 +223,12 @@ class NetworkCollector:
             if req.resource_type not in _INTERESTING:
                 return
             method = "WS" if req.resource_type == "websocket" else req.method
-            self.store.attach_status(method, url, response.status)
+            self.store.attach_response(
+                method,
+                url,
+                response.status,
+                getattr(response, "headers", {}).get("content-type", ""),
+            )
         except Exception:
             pass
 

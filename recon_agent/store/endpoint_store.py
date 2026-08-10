@@ -11,6 +11,7 @@ Browser-queue pruning is stricter and additionally requires UI-state consensus.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import asdict
 from urllib.parse import urlparse
@@ -33,6 +34,7 @@ class EndpointStore:
         self._api: dict[str, ApiEndpoint] = {}
         self._routes: dict[str, UiRoute] = {}
         self._forms: dict[str, FormSpec] = {}
+        self._navigation_paths: set[str] = set()
         self.actions: list[ActionLog] = []
         self.max_distinct = max_distinct_per_segment
         self.spa_hash_routing = spa_hash_routing
@@ -203,13 +205,35 @@ class EndpointStore:
         writer("+ %-4s %s  [%s]", ep.method, ep.url_template, source)
         return ep
 
-    def attach_status(self, method: str, url: str, status: int) -> None:
-        """Best-effort: attach a response status to a matching endpoint."""
+    def attach_response(
+        self,
+        method: str,
+        url: str,
+        status: int,
+        content_type: str = "",
+    ) -> None:
+        """Attach response evidence and identify UI payloads by MIME semantics."""
         template_url = self._normalize(url)
+        media_type = content_type.split(";", 1)[0].strip().lower()
         for ep in self._api.values():
             if ep.method == method.upper() and ep.url_template == template_url:
                 ep.status_codes.add(status)
-                return
+                if media_type:
+                    ep.content_types.add(media_type)
+                # Fetch/XHR is only a transport mechanism. HTML fragments and
+                # component-stream payloads are UI navigation data, not API
+                # endpoints. This is intentionally MIME-driven rather than a
+                # framework query parameter or route-name allowlist.
+                if ep.resource_type in {"fetch", "xhr"} and (
+                    media_type.endswith("html")
+                    or media_type.endswith("+html")
+                    or media_type.endswith("/x-component")
+                ):
+                    ep.resource_type = "navigation"
+
+    def attach_status(self, method: str, url: str, status: int) -> None:
+        """Backward-compatible status-only response attachment."""
+        self.attach_response(method, url, status)
 
     # ---- UI routes -----------------------------------------------------------
 
@@ -217,7 +241,37 @@ class EndpointStore:
         """Whether configured transport metadata marks an endpoint as navigation."""
         return bool(self.navigation_query_params.intersection(ep.param_names))
 
-    def _endpoint_kind(self, ep: ApiEndpoint) -> str:
+    def mark_navigation_url(self, url: str) -> None:
+        """Record a URL discovered as browser/UI state without adding a route row."""
+        path = urlparse(url).path
+        if path:
+            self._navigation_paths.add(path.rstrip("/") or "/")
+
+    def _matches_discovered_navigation(self, ep: ApiEndpoint) -> bool:
+        if ep.method != "GET" or ep.resource_type not in {"fetch", "xhr"}:
+            return False
+        if any("json" in content_type for content_type in ep.content_types):
+            return False
+        path = urlparse(ep.url_template).path.rstrip("/") or "/"
+        candidates = set(self._navigation_paths)
+        candidates.update(
+            (urlparse(route.path).path.rstrip("/") or "/")
+            for route in self._routes.values()
+        )
+        templates = {
+            (urlparse(route.template).path.rstrip("/") or "/")
+            for route in self._routes.values()
+        }
+        if path in candidates or path in templates:
+            return True
+        for template in templates:
+            escaped = re.escape(template)
+            pattern = re.sub(r"\\\{[^}]+\\\}", r"[^/]+", escaped)
+            if re.fullmatch(pattern, path):
+                return True
+        return False
+
+    def endpoint_kind(self, ep: ApiEndpoint) -> str:
         """Classify an endpoint for honest reporting without losing raw data.
 
         The store intentionally retains every observation, but a browser
@@ -231,11 +285,20 @@ class EndpointStore:
             return "static_asset"
         if ep.resource_type == "document":
             return "document"
+        if ep.resource_type == "navigation":
+            return "navigation"
         if self.is_navigation_endpoint(ep):
+            return "navigation"
+        if self._matches_discovered_navigation(ep):
             return "navigation"
         if "network" in ep.sources or "api_spec" in ep.sources:
             return "api"
         return "candidate"
+
+    # Backwards-compatible private name for callers/tests written before the
+    # kind classifier became part of the enrichment boundary.
+    def _endpoint_kind(self, ep: ApiEndpoint) -> str:
+        return self.endpoint_kind(ep)
 
     def _route_template(self, raw_path: str) -> str:
         """Template a route string, handling hash routing.
@@ -275,6 +338,7 @@ class EndpointStore:
         discovered_via: str = "link",
         triggers: list[str] | tuple[str, ...] = (),
     ) -> UiRoute:
+        self.mark_navigation_url(path)
         tmpl = self._route_template(path)
         route = UiRoute(
             path=path,
@@ -351,10 +415,11 @@ class EndpointStore:
         def api_to_dict(ep: ApiEndpoint) -> dict:
             d = asdict(ep)
             d["status_codes"] = sorted(ep.status_codes)
+            d["content_types"] = sorted(ep.content_types)
             d["operation_names"] = sorted(ep.operation_names)
             d["sources"] = sorted(ep.sources)
             d["param_names"] = list(ep.param_names)
-            d["kind"] = self._endpoint_kind(ep)
+            d["kind"] = self.endpoint_kind(ep)
             return d
 
         endpoints = [api_to_dict(e) for e in self._api.values()]
