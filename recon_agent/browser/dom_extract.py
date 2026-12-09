@@ -290,7 +290,6 @@ DOM_EXTRACT_JS = r"""
       readonly: el.hasAttribute("readonly"),
       disabled: el.matches(":disabled") || el.getAttribute("aria-disabled") === "true",
       multiple: el.hasAttribute("multiple"),
-      value: ("value" in el ? el.value : (el.textContent || "")) || "",
       checked: Boolean(el.checked),
       visible: isVisible(el),
       enabled: isEnabled(el),
@@ -400,7 +399,11 @@ DOM_EXTRACT_JS = r"""
     }
     const firstEnabled = (selectors) => {
       for (const selector of selectors) {
-        const candidate = Array.from(f.querySelectorAll(selector)).find(isEnabled);
+        const candidates = Array.from(f.querySelectorAll(selector));
+        if (nativeForm) {
+          candidates.push(...Array.from(f.elements || []).filter((el) => el.matches(selector)));
+        }
+        const candidate = candidates.find((el) => (!nativeForm || el.form === f) && isEnabled(el));
         if (candidate) return candidate;
       }
       return null;
@@ -417,13 +420,17 @@ DOM_EXTRACT_JS = r"""
       syntheticActionSelector,
       ...(semanticCustomForm ? [genericActionSelector] : []),
     ]);
-    const action = f.getAttribute("action") || f.getAttribute("data-action") ||
-      (submit && submit.getAttribute("formaction")) || "";
-    const method = f.getAttribute("method") || f.getAttribute("data-method") ||
-      (submit && submit.getAttribute("formmethod")) || (synthetic ? "unknown" : "get");
+    const formAction = nativeForm ? f.getAttribute("action") :
+      f.getAttribute("data-action") ?? f.getAttribute("action");
+    const action = (submit && submit.getAttribute("formaction")) ?? formAction ?? "";
+    const method = nativeForm
+      ? (submit && submit.hasAttribute("formmethod") ? submit.formMethod : f.method)
+      : ((submit && submit.getAttribute("formmethod")) ||
+         f.getAttribute("data-method") || f.getAttribute("method") || "unknown");
     return {
       action: action,
       method: method.toLowerCase(),
+      base_url: document.baseURI,
       id: f.id || "",
       selector: generateSelector(f),
       submit_selector: submit ? generateSelector(submit) : "",
@@ -493,22 +500,24 @@ DOM_EXTRACT_JS = r"""
     }
   }
   const forms = [
-    ...semanticForms.map((form) => formDescriptor(form, false)),
+    ...semanticForms.map((form) => formDescriptor(form, form.localName !== "form")),
     ...inferredContainers.map((container) => formDescriptor(container, true)),
   ].filter((form) => form.fields.length > 0);
 
   // ---- buttons + button-like elements -----------------------------------
   const buttonEls = document.querySelectorAll(
-    "button, input[type=button], input[type=submit], [role=button], [onclick]"
+    "button, input[type=button], input[type=submit], input[type=image], [role=button], [onclick]"
   );
+  const formActions = new Set(forms.map((form) => form.submit_selector).filter(Boolean));
   const buttons = Array.prototype.map.call(buttonEls, (b) => {
     const tag = b.tagName.toLowerCase();
     const declaredType = (b.getAttribute("type") || "").toLowerCase();
     const buttonText = (b.textContent || b.value || "").trim().slice(0, 200);
-    const submitsForm = Boolean(b.closest("form") || b.getAttribute("form")) && (
-      (tag === "button" && (!declaredType || declaredType === "submit")) ||
-      (tag === "input" && (declaredType === "submit" || declaredType === "image"))
-    );
+    const selector = generateSelector(b);
+    const submitsForm = formActions.has(selector) || (Boolean(b.form) && (
+      (tag === "button" && b.type === "submit") ||
+      (tag === "input" && (b.type === "submit" || b.type === "image"))
+    ));
     // Credential fields are a language-independent authentication signal.
     // OAuth-only controls have no such signal, but safe mode treats otherwise
     // unclassified buttons as observe-only by default.
@@ -531,7 +540,7 @@ DOM_EXTRACT_JS = r"""
       text: buttonText,
       type: (declaredType || tag).toLowerCase(),
       onclick: b.getAttribute("onclick") || "",
-      selector: generateSelector(b),
+      selector: selector,
       aria: b.getAttribute("aria-label") || "",
       submits_form: submitsForm,
       global_control: Boolean(b.closest("nav, header, footer")),
@@ -599,6 +608,7 @@ async def extract_interactions(page) -> dict:
         # A page tearing down under us shouldn't kill the whole crawl.
         result = {}
     # Guarantee the contract shape even if the page returned something odd.
+    result = result if isinstance(result, dict) else {}
     return {
         "links": result.get("links", []),
         "forms": result.get("forms", []),
@@ -629,7 +639,13 @@ def parse_forms(raw: dict, action_base: str = "") -> list[FormSpec]:
         if action_base:
             from urllib.parse import urldefrag
 
-            action = urldefrag(urljoin(action_base, action))[0]
+            base_url = fr.get("base_url") or ""
+            if not base_url.startswith(("http://", "https://")):
+                base_url = action_base
+            try:
+                action = urldefrag(urljoin(base_url, action) if action else action_base)[0]
+            except ValueError:
+                action = ""
 
         # Prefer the JS-generated selector; fall back to an id selector, then
         # to a positional :nth-of-type so the form is always re-locatable.

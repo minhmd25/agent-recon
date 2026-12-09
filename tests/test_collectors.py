@@ -95,6 +95,22 @@ def test_script_urls_preserve_first_seen_order():
     assert collector.script_urls == [first.url, second.url]
 
 
+def test_response_evidence_stays_with_its_request_signature():
+    store = EndpointStore()
+    collector = NetworkCollector(store, ScopeGuard(ScopeConfig(hosts=["example.test"])))
+    url = "https://example.test/api/items"
+    for body, status in ((None, 400), ({"name": "value"}, 200), ({"id": 1}, 422)):
+        request = _Request(url, body=json.dumps(body) if body is not None else None)
+        collector._on_request(request)
+        collector._on_response(SimpleNamespace(url=url, request=request, status=status))
+
+    assert {endpoint.param_names: endpoint.status_codes for endpoint in store.api_endpoints} == {
+        (): {400},
+        ("name",): {200},
+        ("id",): {422},
+    }
+
+
 @pytest.mark.asyncio
 async def test_replace_state_document_anchor_is_not_recorded_as_spa_route():
     class _Page:

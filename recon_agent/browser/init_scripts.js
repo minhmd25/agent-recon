@@ -41,7 +41,10 @@
   };
   const pushCall = (entry) => {
     try {
-      if (recon.calls.length < MAX) recon.calls.push(entry);
+      if (entry.url && recon.calls.length < MAX) {
+        entry.url = new URL(entry.url, document.baseURI).href;
+        recon.calls.push(entry);
+      }
     } catch (e) {
       /* swallow */
     }
@@ -86,6 +89,8 @@
         let method = "GET";
         if (typeof input === "string") {
           url = input;
+        } else if (input instanceof URL) {
+          url = input.href;
         } else if (input && typeof input.url === "string") {
           // Request object
           url = input.url;

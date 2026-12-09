@@ -1,10 +1,10 @@
 """Report exporter — turns a finished crawl into two artifacts (plan §9).
 
-  - report.json : the machine-readable, lossless snapshot (EndpointStore.export()
+  - report.json : the machine-readable snapshot (EndpointStore.export()
     plus the run metadata). This is the canonical output.
   - report.md   : a human-readable digest. A header (target / scope / mode /
     timestamp / LLM usage) followed by tables: API endpoints grouped by category,
-    UI routes, forms (with side-effect + submitted/skip), and the action audit
+    UI routes, form metadata, and the action audit
     trail.
 
 The reporter is deliberately dumb: it only *reads* the plain-dict shape produced
@@ -225,18 +225,15 @@ def export_markdown(store_export: dict, meta: dict, path: str) -> None:
         "Action",
         "Method",
         "Side Effect",
-        "Submitted",
-        "Skip Reason",
-        "Filled By",
+        "Fields",
     ]
     form_rows = [
         [
             _md_escape(f.get("action")),
             _md_escape(f.get("method")),
             _md_escape(f.get("side_effect")),
-            _md_escape(f.get("submitted")),
-            _md_escape(f.get("skip_reason")),
-            _md_escape(f.get("filled_by")),
+            _fmt_list([field.get("name") or field.get("id")
+                       for field in f.get("fields", [])]),
         ]
         for f in store_export.get("forms", [])
     ]
@@ -297,8 +294,8 @@ def write_reports(
 
     if "mode" not in enriched:
         safety = getattr(config, "safety", None)
-        safe_mode = bool(getattr(safety, "safe_mode", False)) if safety else False
-        enriched["mode"] = "safe" if safe_mode else "aggressive"
+        safe_mode = bool(getattr(safety, "safe_mode", True))
+        enriched["mode"] = "restricted" if safe_mode else "custom"
 
     json_path = os.path.join(out_dir, "report.json")
     md_path = os.path.join(out_dir, "report.md")

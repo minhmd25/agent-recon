@@ -172,19 +172,22 @@ class EndpointStore:
             existing.merge(ep)
             return existing
 
-        # Init-script observations intentionally carry no body details. Fold a
-        # weak (no-param) observation into the richer network signature for the
-        # same method/template instead of reporting a phantom duplicate. Keep
-        # genuinely different non-empty parameter signatures distinct.
+        # Inferences without body details can corroborate a known signature.
+        # Observed requests with an empty signature are distinct from requests
+        # with parameters and must retain their own response evidence.
         same_endpoint = [
             item
             for item in self._api.values()
             if item.method == ep.method and item.url_template == ep.url_template
         ]
-        if not ep.param_names and same_endpoint:
+        if not ep.param_names and source not in {"network", "api_spec"} and same_endpoint:
             same_endpoint[0].merge(ep)
             return same_endpoint[0]
-        if len(same_endpoint) == 1 and not same_endpoint[0].param_names:
+        if (
+            len(same_endpoint) == 1
+            and not same_endpoint[0].param_names
+            and same_endpoint[0].source not in {"network", "api_spec"}
+        ):
             weak = same_endpoint[0]
             del self._api[weak.key()]
             weak.param_names = ep.param_names
@@ -211,12 +214,18 @@ class EndpointStore:
         url: str,
         status: int,
         content_type: str = "",
+        *,
+        param_names: tuple[str, ...] | None = None,
     ) -> None:
         """Attach response evidence and identify UI payloads by MIME semantics."""
         template_url = self._normalize(url)
         media_type = content_type.split(";", 1)[0].strip().lower()
         for ep in self._api.values():
-            if ep.method == method.upper() and ep.url_template == template_url:
+            if (
+                ep.method == method.upper()
+                and ep.url_template == template_url
+                and (param_names is None or ep.param_names == param_names)
+            ):
                 ep.status_codes.add(status)
                 if media_type:
                     ep.content_types.add(media_type)

@@ -4,34 +4,26 @@ Ties every layer together:
 
   Phase 0  Boot            : scope, browser up, init-script injected
   Phase 1  Passive recon   : base page, collectors, configured documents, JS evidence
-  Phase 2  Active crawl    : novelty queue, DOM extraction, normalize/dedup, forms
-  Phase 3  Selective agent : gating -> form-fill / auth / js-extract / classify
+  Phase 2  Public crawl   : navigation, DOM extraction, normalization
+  Phase 3  Enrichment     : optional endpoint annotations
   Phase 4  Report          : export JSON + Markdown
 
-Phases 1–2 are pure deterministic (0 token) and usable with --no-llm. The LLM is
-only ever touched in Phase 3 (and on-demand form fills during Phase 2 via the hook).
+Collection runs without an LLM by default. Enabling it adds JS candidates and
+endpoint annotations; neither is used to choose browser interactions.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from hashlib import sha256
 from urllib.parse import urljoin, urlsplit
 
-from .agent.auth_classifier import classify_auth
 from .agent.classifier import enrich_endpoints
 from .agent.client import LLMClient
-from .agent.form_filler import (
-    field_is_fillable,
-    field_key,
-    fill_form,
-    form_value_signature,
-    refine_form_values,
-)
-from .agent.gating import classify_side_effect
 from .agent.js_extractor import (
     has_unresolved_request_construction,
     llm_extract_endpoints,
@@ -39,7 +31,7 @@ from .agent.js_extractor import (
     regex_extract_endpoints,
     regex_extract_requests,
 )
-from .browser.auth import perform_login
+from .browser.collectors import drain_init_calls
 from .browser.doc_extract import (
     extract_oidc_endpoints,
     extract_openapi_endpoints,
@@ -52,14 +44,9 @@ from .browser.url_families import sample_url_families
 from .config import ReconConfig
 from .logsetup import get_logger
 from .report.exporter import write_reports
-from .safety.guards import InteractionPolicy
 from .safety.rate_limit import RateLimiter
 from .safety.scope import ScopeGuard
 from .store.endpoint_store import EndpointStore
-from .store.models import (
-    SIDE_EFFECT_IDEMPOTENT,
-    ActionLog,
-)
 from .store.normalize import is_static_asset
 
 log = get_logger(__name__)
@@ -95,24 +82,13 @@ class ReconOrchestrator:
         self.rate = RateLimiter(self.config.effective_rate_limit_rps)
         self.llm = LLMClient(self.config.llm, self.config.budget)
         self.engine = PlaywrightEngine(self.config, self.store, self.scope)
-        self._interaction_policy = InteractionPolicy.from_config(
-            self.config.safety, self.config.policy
-        )
-        self.authenticated = False
         self._scanned_script_urls: set[str] = set()
         self._scanned_inline_hashes: set[str] = set()
-        self._handled_form_submissions: set[str] = set()
-        self._form_value_cache: dict[tuple, dict[str, str]] = {}
+        self._seen_sitemaps: set[str] = set()
         self._llm_js_calls = 0
         self._llm_js_started_monotonic: float | None = None
         self._llm_enriched_endpoints = 0
-        self._base_visible_text = ""
-        self._base_auth_surface = False
-        self._auth_classification: dict | None = None
         self._discovered_seeds: list[str] = []
-        # Where login landed us (e.g. a dashboard) — seeded into the crawl so the
-        # authenticated area is explored, not just the public entry point.
-        self._post_login_url: str | None = None
         self._pages_visited = 0
         self._family_targets_skipped = 0
         self._interaction_time_budget_hits = 0
@@ -132,10 +108,12 @@ class ReconOrchestrator:
         self._run_started_monotonic: float | None = None
 
     async def run(self) -> dict:
+        if self.config.auth.enabled or self.config.safety.require_auth:
+            raise ValueError("login is paused; run with an anonymous crawl config")
         self._run_started_at = datetime.now(timezone.utc)
         self._run_started_monotonic = time.monotonic()
         log.info("recon start: target=%s mode=%s", self.config.target_url,
-                 "safe" if self.config.safety.safe_mode else "aggressive")
+                 self.config.crawl_mode)
         try:
             await self._phase0_boot()
             if self._stop_at(0):
@@ -162,6 +140,7 @@ class ReconOrchestrator:
             # A failed phase must not strand Chromium/context processes. _finish()
             # already closes on success; stop() is idempotent for error paths.
             await self.engine.stop()
+            await self.llm.close()
             raise
 
     # --- Phase 0 -------------------------------------------------------------
@@ -170,36 +149,6 @@ class ReconOrchestrator:
         log.info("phase 0: boot — launching browser (headless=%s)", self.config.headless)
         await self.engine.start()
         await self._load_robots_rules()
-        # Authenticate before anything else so the whole crawl is logged-in.
-        if self.config.auth.enabled:
-            log.info("phase 0: authenticating as %s", self.config.auth.username)
-            try:
-                login_url = self.config.auth.login_url or self.config.target_url
-                if not self.scope.allowed_by_robots(login_url):
-                    log.warning("phase 0: login blocked by robots.txt: %s", login_url)
-                    self.authenticated = False
-                else:
-                    self.authenticated = await perform_login(self.engine, self.config.auth)
-                if self.authenticated:
-                    # Remember the landing page so Phase 2 explores it too.
-                    landing = self.engine.page.url
-                    if self.scope.in_scope(landing):
-                        self._post_login_url = landing
-            except Exception as exc:
-                log.error("phase 0: login error (%s) — continuing unauthenticated",
-                          type(exc).__name__)
-                self.authenticated = False
-            self.store.log_action(
-                ActionLog(
-                    kind="navigate",
-                    target="login",
-                    detail=f"user={self.config.auth.username}",
-                    performed=self.authenticated,
-                    reason="" if self.authenticated else "login not confirmed",
-                )
-            )
-        if self.config.safety.require_auth and not self.authenticated:
-            raise RuntimeError("authentication is required but login was not confirmed")
 
     async def _load_robots_rules(self) -> None:
         """Load robots policy for every explicitly configured target origin."""
@@ -208,10 +157,6 @@ class ReconOrchestrator:
 
         target = urlsplit(self.config.target_url)
         origins: list[str] = [f"{target.scheme}://{target.netloc}"]
-        if self.config.auth.login_url:
-            login = urlsplit(self.config.auth.login_url)
-            if login.scheme and login.netloc:
-                origins.append(f"{login.scheme}://{login.netloc}")
         for host in self.config.scope.hosts:
             value = str(host).strip()
             if not value:
@@ -233,24 +178,9 @@ class ReconOrchestrator:
         if not self.scope.allowed_by_robots(self.config.target_url):
             log.warning("phase 1: target blocked by robots.txt: %s", self.config.target_url)
             return
+        await self.rate.acquire()
         await self.engine.goto(self.config.target_url)
-        try:
-            base_snapshot = await self.engine.page.evaluate(
-                """() => ({
-                  text: document.body ? document.body.innerText.slice(0, 500) : '',
-                  authSurface: Boolean(document.querySelector(
-                    "input[type='password'], input[autocomplete='current-password'], " +
-                    "input[autocomplete='one-time-code']"
-                  ))
-                })"""
-            )
-            if isinstance(base_snapshot, dict):
-                self._base_visible_text = str(base_snapshot.get("text") or "")
-                self._base_auth_surface = bool(base_snapshot.get("authSurface"))
-        except Exception:
-            self._base_visible_text = ""
-            self._base_auth_surface = False
-
+        await drain_init_calls(self.engine.page, self.store, self.scope)
         # Probe common discovery documents, but only record responses whose
         # content validates. Many SPAs return their index HTML with 200 for every
         # unknown path; treating those as Swagger/GraphQL creates false positives.
@@ -260,6 +190,7 @@ class ReconOrchestrator:
             url = urljoin(self.config.target_url, path)
             if not self.scope.in_scope(url):
                 continue
+            await self.rate.acquire()
             text = await self.engine.fetch_text(url)
             if text and await self._consume_discovery_document(url, text):
                 found_paths += 1
@@ -308,11 +239,20 @@ class ReconOrchestrator:
         kind, locations = extract_sitemap(text)
         if not kind:
             return False
+        self._seen_sitemaps.add(url)
         self.store.add_api("GET", url, resource_type="document", source="network")
-        if kind == "sitemapindex" and depth < 2:
-            for nested_url in locations[:_MAX_SITEMAP_FILES]:
+        if kind == "sitemapindex":
+            if depth >= 2:
+                return True
+            for nested_url in locations:
+                if len(self._seen_sitemaps) >= _MAX_SITEMAP_FILES:
+                    break
+                if nested_url in self._seen_sitemaps:
+                    continue
                 if not self.scope.in_scope(nested_url):
                     continue
+                self._seen_sitemaps.add(nested_url)
+                await self.rate.acquire()
                 nested = await self.engine.fetch_text(nested_url)
                 if nested:
                     await self._consume_sitemap(nested_url, nested, depth + 1)
@@ -344,11 +284,6 @@ class ReconOrchestrator:
             for value in (
                 self.config.target_url,
                 *self._discovered_seeds,
-                *(
-                    [self._post_login_url]
-                    if self._post_login_url
-                    else []
-                ),
                 *(
                     node.get("url", "")
                     for node in self._state_graph_export.get("nodes", [])
@@ -414,7 +349,7 @@ class ReconOrchestrator:
                     text = await asyncio.wait_for(
                         self.engine.fetch_text(src), timeout=timeout
                     )
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 log.debug("JS bundle fetch timed out after %gs: %s", timeout, src)
                 continue
             if text:
@@ -504,30 +439,23 @@ class ReconOrchestrator:
                     if self.scope.in_scope(full) and not is_known_navigation(full):
                         self.store.add_api("GET", full, source="js_bundle")
 
-    # --- Phase 2: aggressive crawl ------------------------------------------
+    # --- Phase 2: public crawl ----------------------------------------------
 
     async def _phase2_crawl(self) -> None:
         log.info("phase 2: crawl (max_pages=%d, max_depth=%d)",
                  self.config.budget.max_pages, self.config.budget.max_depth)
-        navigator = SpaNavigator(
-            self.engine, self.store, self.config, self.rate, on_form=self._handle_form
-        )
+        navigator = SpaNavigator(self.engine, self.store, self.config, self.rate)
         seeds = _sample_sitemap_seeds(
             self._discovered_seeds,
             total_limit=self.config.budget.max_sitemap_urls,
             per_template=self.config.budget.max_sitemap_urls_per_template,
             threshold=self.config.budget.max_distinct_per_segment,
         )
-        if self._post_login_url:
-            seeds.insert(0, self._post_login_url)
         seeds = list(dict.fromkeys(seeds)) or None
-        if self._post_login_url:
-            log.info("phase 2: seeding crawl with post-login page %s", self._post_login_url)
         if self._discovered_seeds:
-            selected_seed_count = len(seeds or []) - (1 if self._post_login_url else 0)
             log.info(
                 "phase 2: selected %d/%d sitemap URL(s) across URL families",
-                max(0, selected_seed_count),
+                len(seeds or []),
                 len(self._discovered_seeds),
             )
         try:
@@ -547,367 +475,11 @@ class ReconOrchestrator:
             if navigator.stop_reason:
                 self._crawl_stop_reason = navigator.stop_reason
         # A second pass picks up lazy chunks observed while routes/buttons/forms
-        # were exercised. Already-scanned scripts are skipped, so this stays cheap.
+        # were explored. Already-scanned scripts are skipped, so this stays cheap.
         await self._scan_js_bundles()
         log.info("phase 2 done: %d api endpoints, %d routes, %d forms",
                  len(self.store.api_endpoints), len(self.store.routes),
                  len(self.store.forms))
-
-    async def _handle_form(self, form, route_url: str | None = None) -> None:
-        """Phase-3 hook fired during crawl: decide + (maybe) submit a form."""
-        # Metadata dedup is global, but a form is an action in a particular UI
-        # state. The same selector/action can legitimately trigger different
-        # behavior on different routes, so submission dedup includes crawl state.
-        route_key = self.store.crawl_key(route_url or self.engine.page.url)
-        form_identity = (
-            f"{form.ui_selector}::{form.key()}" if form.ui_selector else form.key()
-        )
-        submission_key = f"{route_key}::{form_identity}"
-        if submission_key in self._handled_form_submissions:
-            return
-        self._handled_form_submissions.add(submission_key)
-        form.side_effect = classify_side_effect(form)
-
-        # safe-mode: only submit idempotent forms
-        if self.config.safety.safe_mode and form.side_effect != SIDE_EFFECT_IDEMPOTENT:
-            form.skip_reason = "safe-mode: mutating form not submitted"
-            return
-        if not self.config.safety.submit_mutating_forms and (
-            form.side_effect != SIDE_EFFECT_IDEMPOTENT
-        ):
-            form.skip_reason = "submit_mutating_forms disabled"
-            return
-
-        # Explicit target/user policy can deny a form in any language.
-        joined = " ".join(
-            str(f.get("name", "")) + " " + str(f.get("id", "")) for f in form.fields
-        )
-        denial = self._interaction_policy.deny_reason(
-            f"{joined} {form.action}"
-        )
-        if denial:
-            form.skip_reason = denial
-            log.debug("form skipped (%s): %s", denial, form.action)
-            return
-
-        # When authenticated, don't re-submit the login form — it would churn the
-        # session and add noise. We already have a valid session from Phase 0.
-        if self.authenticated and self._is_login_form(form):
-            form.skip_reason = "login form (already authenticated)"
-            log.debug("form skipped (already authenticated): %s", form.action)
-            return
-
-        # fill (heuristic + LLM if gating says so)
-        value_signature = form_value_signature(form)
-        cached_values = self._form_value_cache.get(value_signature)
-        if cached_values is not None:
-            values = dict(cached_values)
-            form.filled_by = "cache"
-        else:
-            values = await fill_form(
-                form, self.llm, self.config.llm.form_field_threshold
-            )
-        log.info("form submit: %s %s (%d fields, filled_by=%s)",
-                 form.method.upper(), form.action, len(values), form.filled_by)
-        await self._submit_form(form, values)
-        if value_signature and form.filled_by == "llm":
-            self._form_value_cache[value_signature] = dict(values)
-
-    @staticmethod
-    def _is_login_form(form) -> bool:
-        """A form containing a password field is treated as a login form."""
-        return any(
-            str(f.get("type", "")).lower() == "password" for f in form.fields
-        )
-
-    async def _submit_form(self, form, values: dict) -> None:
-        page = self.engine.page
-        await self.rate.acquire()
-        observed_requests: list[str] = []
-        listener_attached = False
-
-        def record_request(request) -> None:
-            observed_requests.append(request.url)
-
-        try:
-            form_element = (
-                await page.query_selector(form.ui_selector) if form.ui_selector else None
-            )
-
-            async def query_control(selector: str, *, page_first: bool = False):
-                if not selector:
-                    return None
-                roots = (page, form_element) if page_first else (form_element, page)
-                for root in roots:
-                    if root is None:
-                        continue
-                    try:
-                        found = await root.query_selector(selector)
-                    except Exception:
-                        found = None
-                    if found is not None:
-                        return found
-                return None
-
-            async def control_for(field: dict, value: str = ""):
-                name = str(field.get("name") or "")
-                field_type = str(field.get("type") or "").lower()
-                if field_type == "radio" and name:
-                    escaped_name = name.replace("\\", "\\\\").replace('"', '\\"')
-                    escaped_value = str(value).replace("\\", "\\\\").replace('"', '\\"')
-                    selected = await query_control(
-                        f'[name="{escaped_name}"][value="{escaped_value}"]'
-                    )
-                    if selected is not None:
-                        return selected
-                selector = str(field.get("selector") or "")
-                if selector:
-                    return await query_control(selector, page_first=True)
-                if name:
-                    escaped_name = name.replace("\\", "\\\\").replace('"', '\\"')
-                    return await query_control(f'[name="{escaped_name}"]')
-                field_id = str(field.get("id") or "")
-                if field_id:
-                    escaped_id = field_id.replace("\\", "\\\\").replace('"', '\\"')
-                    return await query_control(f'[id="{escaped_id}"]', page_first=True)
-                return None
-
-            async def apply_values(candidate_values: dict[str, str]) -> None:
-                fields_by_key = {
-                    field_key(field): field
-                    for field in form.fields
-                    if field_key(field) and field_is_fillable(field)
-                }
-                for key, value in candidate_values.items():
-                    field = fields_by_key.get(key)
-                    if field is None:
-                        continue
-                    try:
-                        field_type = str(field.get("type", "")).lower()
-                        tag = str(field.get("tag", "")).lower()
-                        el = await control_for(field, str(value))
-                        if el is None:
-                            continue
-                        if field_type == "radio":
-                            await el.check()
-                        elif field_type == "checkbox":
-                            checked = str(value).strip().lower() not in {
-                                "", "0", "false", "off", "no", "none",
-                            }
-                            if checked:
-                                await el.check()
-                            else:
-                                await el.uncheck()
-                        elif field_type == "combobox" and tag != "select":
-                            # ARIA comboboxes are commonly buttons controlling a
-                            # portalled listbox. Pick the first enabled option;
-                            # if the popup is not addressable, use its standard
-                            # keyboard interaction contract.
-                            await el.click()
-                            controlled_id = str(field.get("aria_controls") or "")
-                            option = None
-                            if controlled_id:
-                                escaped = controlled_id.replace(
-                                    "\\", "\\\\"
-                                ).replace('"', '\\"')
-                                option = await query_control(
-                                    f'[id="{escaped}"] [role="option"]:not([aria-disabled="true"])',
-                                    page_first=True,
-                                )
-                            if option is None:
-                                option = await query_control(
-                                    '[role="listbox"] [role="option"]:'
-                                    'not([aria-disabled="true"])',
-                                    page_first=True,
-                                )
-                            if option is not None:
-                                await option.click()
-                            else:
-                                await el.press("ArrowDown")
-                                await el.press("Enter")
-                        elif tag == "select" or field_type == "select":
-                            try:
-                                await el.select_option(str(value))
-                            except Exception:
-                                # ARIA/custom comboboxes are often editable rather
-                                # than native <select> elements.
-                                await el.fill(str(value))
-                        elif field_type == "file":
-                            await el.set_input_files(
-                                {
-                                    "name": "recon-upload.txt",
-                                    "mimeType": "text/plain",
-                                    "buffer": b"authorized recon test upload\n",
-                                }
-                            )
-                        else:
-                            await el.fill(str(value))
-                    except Exception:
-                        continue
-
-            async def validation_errors() -> list[dict]:
-                errors: list[dict] = []
-                for field in form.fields:
-                    key = field_key(field)
-                    if not key or not field_is_fillable(field):
-                        continue
-                    el = await control_for(field, str(values.get(key, "")))
-                    evaluate = getattr(el, "evaluate", None) if el is not None else None
-                    if not callable(evaluate):
-                        continue
-                    try:
-                        result = await evaluate(
-                            """el => ({
-                              valid: !(el.willValidate) || el.validity.valid,
-                              message: el.validationMessage || '',
-                              value: ('value' in el ? el.value : el.textContent) || '',
-                              validity: el.validity ? {
-                                valueMissing: el.validity.valueMissing,
-                                typeMismatch: el.validity.typeMismatch,
-                                patternMismatch: el.validity.patternMismatch,
-                                tooShort: el.validity.tooShort,
-                                tooLong: el.validity.tooLong,
-                                rangeUnderflow: el.validity.rangeUnderflow,
-                                rangeOverflow: el.validity.rangeOverflow,
-                                stepMismatch: el.validity.stepMismatch,
-                                badInput: el.validity.badInput
-                              } : {}
-                            })"""
-                        )
-                    except Exception:
-                        continue
-                    if isinstance(result, dict) and not result.get("valid", True):
-                        errors.append(
-                            {
-                                "key": key,
-                                "message": str(result.get("message") or "invalid"),
-                                "value": str(result.get("value") or ""),
-                                "validity": result.get("validity") or {},
-                            }
-                        )
-                return errors
-
-            # Observe before filling: modern search/filter controls frequently
-            # call the backend from input/change handlers and have no meaningful
-            # submit button at all.
-            page.on("request", record_request)
-            listener_attached = True
-            await apply_values(values)
-            errors = await validation_errors()
-            for _ in range(self.config.llm.max_form_repair_attempts):
-                if not errors:
-                    break
-                repaired = await refine_form_values(form, values, errors, self.llm)
-                if not repaired:
-                    break
-                known_keys = {field_key(field) for field in form.fields}
-                values.update(
-                    {key: str(value) for key, value in repaired.items() if key in known_keys}
-                )
-                form.filled_by = "llm"
-                await apply_values(values)
-                errors = await validation_errors()
-
-            if errors:
-                keys = ", ".join(error["key"] for error in errors[:5])
-                form.skip_reason = f"client validation failed: {keys}"
-                self.store.log_action(
-                    ActionLog(
-                        kind="submit",
-                        target=form.key(),
-                        detail=form.action,
-                        performed=False,
-                        reason=form.skip_reason,
-                    )
-                )
-                return
-
-            submit_error: str | None = None
-            # If filling a synthetic form already produced traffic, that is the
-            # action we wanted to observe. Do not click a merely-nearby button.
-            if not (form.synthetic and observed_requests):
-                btn = await query_control(form.submit_selector, page_first=True)
-                if btn is None and not form.synthetic:
-                    btn = await query_control(
-                        'button:not([type]):not([disabled]), '
-                        'button[type="submit"]:not([disabled]), '
-                        'input[type="submit"]:not([disabled]), '
-                        'input[type="image"]:not([disabled]), '
-                        '[role="button"][aria-disabled="false"]'
-                    )
-                if btn:
-                    try:
-                        await btn.click(timeout=3000)
-                    except Exception as exc:
-                        submit_error = type(exc).__name__
-                elif form.synthetic:
-                    # Enter is the browser-native commit gesture for standalone
-                    # one-line fields. Never do this for multiline controls.
-                    target = next(
-                        (
-                            field
-                            for field in form.fields
-                            if field_is_fillable(field)
-                            and str(field.get("tag") or "").lower()
-                            not in {"textarea"}
-                            and str(field.get("type") or "").lower()
-                            not in {"contenteditable"}
-                        ),
-                        None,
-                    )
-                    control = await control_for(target) if target else None
-                    press = getattr(control, "press", None) if control is not None else None
-                    if callable(press):
-                        try:
-                            await press("Enter")
-                        except Exception as exc:
-                            submit_error = type(exc).__name__
-                else:
-                    evaluate = getattr(form_element, "evaluate", None)
-                    if callable(evaluate):
-                        await evaluate(
-                            """form => {
-                              if (typeof form.requestSubmit === 'function') form.requestSubmit();
-                              else form.dispatchEvent(new Event('submit', {bubbles:true,cancelable:true}));
-                            }"""
-                        )
-                    else:
-                        await page.keyboard.press("Enter")
-            await self.engine.wait_settled()
-
-            if observed_requests:
-                form.submitted = True
-                form.skip_reason = None
-                self.store.log_action(
-                    ActionLog(kind="submit", target=form.key(), detail=form.action)
-                )
-            else:
-                form.skip_reason = (
-                    f"submit error: {submit_error}"
-                    if submit_error
-                    else "submit produced no network request"
-                )
-                self.store.log_action(
-                    ActionLog(
-                        kind="submit",
-                        target=form.key(),
-                        detail=form.action,
-                        performed=False,
-                        reason=form.skip_reason,
-                    )
-                )
-        except Exception as exc:
-            form.skip_reason = f"submit error: {type(exc).__name__}"
-            self.store.log_action(
-                ActionLog(kind="submit", target=form.key(), detail=form.action,
-                          performed=False, reason=form.skip_reason)
-            )
-        finally:
-            if listener_attached:
-                try:
-                    page.remove_listener("request", record_request)
-                except Exception:
-                    pass
 
     # --- Phase 3: selective agent -------------------------------------------
 
@@ -918,24 +490,6 @@ class ReconOrchestrator:
         log.info("phase 3: LLM enrichment (%s)", self.config.llm.model)
         # Use the base-page snapshot. The browser may finish Phase 2 on an
         # unrelated route, so reading it here would mislabel the target entry.
-        if self._base_visible_text and self._base_auth_surface:
-            self._auth_classification = await classify_auth(
-                self._base_visible_text, self.llm
-            )
-            self.store.log_action(
-                ActionLog(
-                    kind="navigate",
-                    target="auth-classify",
-                    detail=str(self._auth_classification.get("type")),
-                )
-            )
-        elif self._base_visible_text:
-            self._auth_classification = {
-                "type": "none",
-                "fields": [],
-                "strategy": "no credential surface observed on the base page",
-            }
-
         # Only semantic API inventory is enriched. Documents, navigations, and
         # static assets keep their observed facts without spending LLM budget.
         if not self.llm.budget_exceeded():
@@ -972,7 +526,8 @@ class ReconOrchestrator:
         out_dir = self.config.output_dir
         if self.config.output_per_run:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            out_dir = os.path.join(out_dir, stamp)
+            os.makedirs(out_dir, exist_ok=True)
+            out_dir = tempfile.mkdtemp(prefix=f"{stamp}_", dir=out_dir)
         json_path, md_path = write_reports(
             self.store,
             self.config,
@@ -997,9 +552,8 @@ class ReconOrchestrator:
         return {
             "target": self.config.target_url,
             "scope_hosts": self.config.scope.hosts,
-            "mode": "safe" if self.config.safety.safe_mode else "aggressive",
-            "authenticated": self.authenticated,
-            "auth_user": self.config.auth.username if self.authenticated else None,
+            "mode": self.config.crawl_mode,
+            "authenticated": False,
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "started_at": (
                 self._run_started_at.isoformat(timespec="seconds")
@@ -1023,5 +577,4 @@ class ReconOrchestrator:
             "llm_last_error": self.llm.last_error,
             "llm_js_enrichment_calls": self._llm_js_calls,
             "llm_enriched_endpoints": self._llm_enriched_endpoints,
-            "auth_classification": self._auth_classification,
         }

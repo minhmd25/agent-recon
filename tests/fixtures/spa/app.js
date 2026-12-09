@@ -31,7 +31,7 @@ function render(route) {
     app.innerHTML += '<form id="search" action="/api/v1/search" method="get">' +
       '<input name="q" type="search" placeholder="search" />' +
       '<button type="submit">Search</button></form>';
-    app.innerHTML += '<button id="route-action">Route Action</button>';
+    app.innerHTML += '<button id="route-action" aria-expanded="false">Route Action</button>';
     document.getElementById("route-action").addEventListener("click", () => {
       fetch("/api/route/dashboard");
     });
@@ -53,7 +53,11 @@ function render(route) {
       '<input name="tier" type="radio" value="pro" />' +
       '<input name="attachment" type="file" required />' +
       '<button type="submit">Save preferences</button></form>';
-    app.innerHTML += '<button id="route-action">Route Action</button>';
+    app.innerHTML +=
+      '<form action="/api/v1/search" method="get">' +
+      '<input name="q" value="fixture-private-value" />' +
+      '<button type="submit" formmethod="post" formaction="/api/v1/users/override">Apply</button></form>';
+    app.innerHTML += '<button id="route-action" aria-expanded="false">Route Action</button>';
     document.getElementById("route-action").addEventListener("click", () => {
       fetch("/api/route/users");
     });
@@ -71,6 +75,7 @@ window.addEventListener("hashchange", route);
 window.addEventListener("DOMContentLoaded", () => {
   route();
   new Worker("/static/worker.js");
+  navigator.sendBeacon("/api/beacon", "test");
 
   let lazyLoaded = false;
   window.addEventListener("scroll", () => {
@@ -99,12 +104,9 @@ window.addEventListener("DOMContentLoaded", () => {
     const next = document.createElement("button");
     next.id = "modal-next";
     next.textContent = "Continue";
+    next.setAttribute("aria-expanded", "false");
     next.addEventListener("click", () => fetch("/api/modal/deep"));
     document.body.appendChild(next);
-  });
-
-  document.getElementById("send-beacon").addEventListener("click", () => {
-    navigator.sendBeacon("/api/beacon", "test");
   });
 
   document.getElementById("open-popup").addEventListener("click", () => {

@@ -1,9 +1,8 @@
 """Configuration — the single source of truth for every toggle.
 
-Experimental mode (plan §0): the tool runs FULL-feature by default. Scope and
-crawl budgets stay enabled because they keep discovery bounded. Safe mode uses
-DOM semantics by default; application-specific allow/deny vocabulary belongs in
-``PolicyConfig``.
+The default run inventories public pages. Scope, robots rules, and crawl
+budgets keep discovery bounded. Browser controls are evaluated by DOM semantics
+and any application-specific rules in ``PolicyConfig``.
 
 Loaded from a YAML file and/or overridden by CLI flags. Uses pydantic so bad
 config fails loudly and early.
@@ -12,6 +11,7 @@ config fails loudly and early.
 from __future__ import annotations
 
 import re
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -22,20 +22,19 @@ class ScopeConfig(BaseModel):
     # Host allow-list. Empty => derived from target_url at load time.
     hosts: list[str] = Field(default_factory=list)
     enabled: bool = True              # --no-scope sets this False
-    respect_robots: bool = False      # experimental default: ignore robots
+    respect_robots: bool = True
     # Path prefixes are intentionally NOT restricted in experimental mode.
 
 
 class SafetyConfig(BaseModel):
     """Guardrails based on interaction semantics, not application copy."""
 
-    safe_mode: bool = False
+    safe_mode: bool = True
     # In safe mode, controls with no non-mutating DOM semantics are observed but
     # not clicked unless a policy allow-pattern opts them in.
     click_unclassified_controls: bool = False
     rate_limit_rps: float | None = None   # None => no throttle (experimental)
-    submit_mutating_forms: bool = True    # aggressive default; safe_mode flips it
-    require_auth: bool = False        # gate the run behind an explicit ack
+    require_auth: bool = False        # reject legacy runs that require login
 
 
 class PolicyConfig(BaseModel):
@@ -81,13 +80,7 @@ class PolicyConfig(BaseModel):
 
 
 class AuthConfig(BaseModel):
-    """Authenticated recon: log in before crawling (plan §6.2, UC2).
-
-    When enabled, Phase 0 navigates to the login page, fills the credential into
-    the detected username/password fields, submits, and verifies the session is
-    established — so the crawl sees pages/endpoints that require login. Field
-    names are auto-detected from the form; override only if detection fails.
-    """
+    """Legacy login settings retained while the public crawl is unauthenticated."""
 
     enabled: bool = False
     username: str | None = None
@@ -107,8 +100,8 @@ class AuthConfig(BaseModel):
 class BudgetConfig(BaseModel):
     """Convergence limits — NOT safety. Stops infinite loops (crawl traps)."""
 
-    max_pages: int = 500
-    max_depth: int = 6
+    max_pages: int = Field(default=50, ge=1)
+    max_depth: int = Field(default=6, ge=0)
     # UI-state convergence: re-snapshot after every click and stop a route when
     # it keeps producing controls or click failures indefinitely.
     max_interactions_per_page: int = 50
@@ -196,7 +189,7 @@ class ReconConfig(BaseModel):
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
-    llm: LLMConfig = Field(default_factory=LLMConfig)
+    llm: LLMConfig = Field(default_factory=lambda: LLMConfig(enabled=False))
     log_level: str = "info"           # debug | info | warning | error
 
     headless: bool = True
@@ -204,13 +197,16 @@ class ReconConfig(BaseModel):
     networkidle_ms: int = 2_000       # quiet window to consider a route "settled"
     output_dir: str = "./recon_output"
     output_per_run: bool = True       # write each run into a timestamped subfolder
-    stop_after_phase: int | None = None   # for testing individual phases
+    stop_after_phase: int | None = Field(default=None, ge=0, le=3)
 
     @field_validator("target_url")
     @classmethod
     def _must_have_scheme(cls, v: str) -> str:
-        if not v.startswith(("http://", "https://")):
-            raise ValueError("target_url must start with http:// or https://")
+        parsed = urlsplit(v)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("target_url must be an absolute http:// or https:// URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("target_url must not contain credentials")
         return v
 
     def finalize(self) -> ReconConfig:
@@ -224,13 +220,14 @@ class ReconConfig(BaseModel):
         return self
 
     @property
+    def crawl_mode(self) -> str:
+        return "restricted" if self.safety.safe_mode else "custom"
+
+    @property
     def effective_rate_limit_rps(self) -> float | None:
         """Return the explicit rate, or a conservative safe-mode default.
 
-        Historically ``safe_mode`` still ran page visits and clicks flat-out
-        unless a rate was repeated in every config. That made safe scans prone
-        to WAF challenges. Aggressive mode keeps the old unlimited default;
-        safe mode defaults to two top-level actions per second.
+        Restricted mode defaults to two top-level actions per second.
         """
         if self.safety.rate_limit_rps is not None:
             return self.safety.rate_limit_rps

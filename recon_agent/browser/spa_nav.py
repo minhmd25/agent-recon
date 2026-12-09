@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
+from ..agent.gating import classify_side_effect
 from ..config import ReconConfig
 from ..logsetup import get_logger
 from ..safety.guards import InteractionPolicy
@@ -61,20 +62,16 @@ class SpaNavigator:
         store: EndpointStore,
         config: ReconConfig,
         rate_limiter: RateLimiter,
-        on_form=None,
     ):
         self.engine = engine
         self.store = store
         self.config = config
         self.rate = rate_limiter
-        # on_form(form) -> awaitable: called for each discovered form (Phase 3 hook)
-        self.on_form = on_form
         self._interaction_policy = InteractionPolicy.from_config(
             self.config.safety, self.config.policy
         )
         self._pages_visited = 0
         self._clicked_interactions: set[str] = set()
-        self._handled_forms: set[str] = set()
         self._escaped_modals: set[str] = set()
         self._modal_close_attempts: dict[str, int] = {}
         self._abort_crawl = False
@@ -125,9 +122,8 @@ class SpaNavigator:
     async def crawl(self, base_url: str, seeds: list[str] | None = None) -> None:
         """Explore routes from ``base_url`` with family-state novelty priority.
 
-        `seeds` are extra start URLs (e.g. a post-login landing page) queued at
-        depth 0 alongside base_url, so an authenticated area is explored even
-        when it isn't linked from the public entry point.
+        `seeds` are extra start URLs (e.g. sitemap entries) queued alongside
+        base_url at depth 0.
         """
         # Queue priority is recomputed from observed family-state novelty at
         # every pop. Live discoveries win ties over passive seeds, but neither a
@@ -242,7 +238,7 @@ class SpaNavigator:
 
             # the actual settled URL is our base state for restore comparisons
             base_state = self.page.url
-            await self._record_route_triggers(base_state, request_marker)
+            await self._record_route_triggers(base_state, request_marker, visited=True)
 
             blocking_reason = self._blocking_stop_reason()
             if blocking_reason:
@@ -360,9 +356,8 @@ class SpaNavigator:
         """Extract interactions at the current state, click safe clickables, diff.
 
         `base_state` is the route we are exploring; any interaction that navigates
-        away (a form submit, a link-like button) is followed by a restore to this
-        state, so (a) the landed API URL is not mis-recorded as a UI route and
-        (b) the next interaction operates on the correct page, not a stale one.
+        away is followed by a restore to this state so the next interaction
+        operates on the correct page.
         """
         if not await self._ensure_page():
             self._abort_closed_browser(base_state)
@@ -390,6 +385,7 @@ class SpaNavigator:
 
         failure_count = 0
         no_discovery_count = 0
+        stop_interactions = False
         page_started_monotonic = time.monotonic()
         max_interactions = max(0, self.config.budget.max_interactions_per_page)
         max_failures = max(
@@ -399,7 +395,42 @@ class SpaNavigator:
         # One interaction per fresh snapshot is the central convergence rule:
         # after a modal, route transition, re-render, or failed click we never
         # continue walking stale ElementHandles from an earlier UI state.
-        for _ in range(max_interactions):
+        for interaction in range(max_interactions + 1):
+            if not await self._ensure_page():
+                self._abort_closed_browser(base_state)
+                break
+            if not await self._at_base(base_state):
+                await self._restore(base_state)
+                if self._abort_crawl or not await self._at_base(base_state):
+                    break
+                raw = await extract_interactions(self.page)
+            await drain_init_calls(self.page, self.store, self.engine.scope)
+            discovered.extend(await drain_routes(self.page, self.store))
+
+            for candidate in raw.get("api_endpoints", []):
+                candidate_text = str(candidate)
+                if "..." in candidate_text or "…" in candidate_text:
+                    continue
+                try:
+                    full = urljoin(self.page.url, candidate_text)
+                except ValueError:
+                    continue
+                if self.engine.scope.in_scope(full) and self.engine.scope.allowed_by_robots(full):
+                    self.store.add_api("GET", full, source="dom_attr")
+
+            for link in raw.get("links", []):
+                href = self._link_candidate(link)
+                if href:
+                    discovered.append(href)
+
+            for form in parse_forms(raw, action_base=self.page.url):
+                form.side_effect = classify_side_effect(form)
+                form.skip_reason = "inventory only"
+                self.store.add_form(form)
+
+            if passive_only or stop_interactions or interaction == max_interactions:
+                break
+
             page_seconds = self.config.budget.max_interaction_seconds_per_page
             if (
                 page_seconds > 0
@@ -412,42 +443,6 @@ class SpaNavigator:
                     page_seconds,
                 )
                 break
-            if not await self._ensure_page():
-                self._abort_closed_browser(base_state)
-                break
-            if not await self._at_base(base_state):
-                await self._restore(base_state)
-                if self._abort_crawl:
-                    break
-                raw = await extract_interactions(self.page)
-
-            await drain_init_calls(self.page, self.store, self.engine.scope)
-            discovered.extend(await drain_routes(self.page, self.store))
-
-            for candidate in raw.get("api_endpoints", []):
-                candidate_text = str(candidate)
-                if "..." in candidate_text or "…" in candidate_text:
-                    continue
-                full = urljoin(self.page.url, candidate_text)
-                if self.engine.scope.in_scope(full) and self.engine.scope.allowed_by_robots(full):
-                    self.store.add_api("GET", full, source="dom_attr")
-
-            for link in raw.get("links", []):
-                href = self._link_candidate(link)
-                if href:
-                    discovered.append(href)
-
-            # Store all form metadata, but only operate visible forms in the
-            # current interaction scope. A modal blocks background forms.
-            raw_forms = raw.get("forms", [])
-            forms = parse_forms(raw, action_base=self.page.url)
-            for form in forms:
-                self.store.add_form(form)
-
-            if passive_only:
-                log.debug("passive-only exploration for unstable URL family: %s", base_state)
-                break
-
             active_modal = raw.get("active_modal")
             candidate = self._next_button(raw, base_state) if active_modal else None
             if active_modal and candidate is None:
@@ -455,10 +450,7 @@ class SpaNavigator:
                     raw = await extract_interactions(self.page)
                     failure_count = 0
                     continue
-                # If Escape is unsupported, consider remaining controls inside
-                # the modal. The normal safety guard still blocks commercial or
-                # mutating actions; benign "Continue"-style controls can reveal
-                # deeper UI/API states across custom modal implementations.
+                # Remaining controls still pass the same interaction policy.
                 candidate = self._next_button(
                     raw,
                     base_state,
@@ -470,38 +462,6 @@ class SpaNavigator:
                         base_state,
                     )
                     break
-
-            # On an unobstructed page, handle forms before ordinary buttons so
-            # a route with many controls cannot starve form endpoint discovery.
-            if not active_modal and self.on_form is not None:
-                form_pair = None
-                form_interaction_key = ""
-                for form_raw, form in zip(raw_forms, forms, strict=False):
-                    if self._is_global_selector(form.ui_selector):
-                        key = f"global::form::{form.ui_selector}::{form.key()}"
-                    else:
-                        key = (
-                            f"{self.store.crawl_key(base_state)}::form::"
-                            f"{form.ui_selector}::{form.key()}"
-                        )
-                    if (
-                        form_raw.get("visible", True)
-                        and form_raw.get("enabled", True)
-                        and key not in self._handled_forms
-                    ):
-                        form_pair = (form_raw, form)
-                        form_interaction_key = key
-                        break
-                if form_pair is not None:
-                    _, form = form_pair
-                    self._handled_forms.add(form_interaction_key)
-                    request_marker = self._collector_mark()
-                    await self.on_form(self.store.add_form(form), base_state)
-                    await self._record_route_triggers(base_state, request_marker)
-                    if not await self._at_base(base_state):
-                        await self._restore(base_state)
-                    raw = await extract_interactions(self.page)
-                    continue
 
             if candidate is None and not active_modal:
                 candidate = self._next_button(raw, base_state)
@@ -516,7 +476,7 @@ class SpaNavigator:
                     self._modal_close_attempts[signature] = (
                         self._modal_close_attempts.get(signature, 0) + 1
                     )
-                if self.config.safety.safe_mode and (
+                if (
                     btn.get("is_auth_action")
                     or (
                         raw.get("auth_surface")
@@ -568,7 +528,11 @@ class SpaNavigator:
                     discovered.extend(await drain_routes(self.page, self.store))
                     await self._record_route_triggers(base_state, request_marker)
                     if not await self._at_base(base_state):
+                        if await self._has_html_document():
+                            discovered.append(self.page.url)
                         await self._restore(base_state)
+
+                    raw = await extract_interactions(self.page)
 
                     if self.store.discovery_signal_count > discovery_before:
                         no_discovery_count = 0
@@ -585,7 +549,7 @@ class SpaNavigator:
                                 base_state,
                                 no_discovery_count,
                             )
-                            break
+                            stop_interactions = True
 
                 if failure_count >= max_failures:
                     failed_family = self._family_tracker.shape(base_state)
@@ -603,11 +567,11 @@ class SpaNavigator:
                         failure_count,
                     )
                     break
-                raw = await extract_interactions(self.page)
+                if outcome != _CLICK_OK:
+                    raw = await extract_interactions(self.page)
                 continue
 
-            if candidate is None:
-                break
+            break
 
         self._family_tracker.record_state(base_state, state_fingerprint)
         self.state_graph.record_state(
@@ -617,17 +581,12 @@ class SpaNavigator:
         )
         return discovered
 
-    @staticmethod
-    def _is_global_selector(selector: str) -> bool:
-        value = (selector or "").lower()
-        return any(token in value for token in ("header", "nav", "footer"))
-
     def _collector_mark(self) -> int:
         collector = getattr(self.engine, "collector", None)
         mark = getattr(collector, "mark", None)
         return int(mark()) if callable(mark) else 0
 
-    async def _record_route_triggers(self, route: str, marker: int) -> None:
+    async def _record_route_triggers(self, route: str, marker: int, *, visited: bool = False) -> None:
         collector = getattr(self.engine, "collector", None)
         keys_since = getattr(collector, "keys_since", None)
         if not callable(keys_since):
@@ -644,29 +603,34 @@ class SpaNavigator:
                 and not any(is_static_asset(value) for value in endpoint.raw_examples)
             )
         ]
-        if triggers:
-            parsed = urlparse(route)
-            route_path = parsed.path or "/"
-            if parsed.query:
-                route_path += "?" + parsed.query
-            if parsed.fragment:
-                fragment = parsed.fragment
-                router_hash = fragment.startswith(("/", "!"))
-                target_exists = False
-                if not router_hash:
-                    try:
-                        target_exists = bool(
-                            await self.page.evaluate(
-                                "(id) => Boolean(document.getElementById(id) || "
-                                "document.getElementsByName(id).length)",
-                                fragment,
-                            )
-                        )
-                    except Exception:
-                        pass
-                if router_hash or not target_exists:
-                    route_path += "#" + fragment
-            self.store.add_route(route_path, discovered_via="visit", triggers=triggers)
+        if not triggers:
+            if not visited or not await self._has_html_document():
+                return
+        parsed = urlparse(route)
+        route_path = parsed.path or "/"
+        if parsed.query:
+            route_path += "?" + parsed.query
+        if parsed.fragment:
+            fragment = parsed.fragment
+            target_exists = fragment == "top"
+            if not target_exists and not fragment.startswith(("/", "!")):
+                try:
+                    target_exists = bool(await self.page.evaluate(
+                        "(id) => Boolean(document.getElementById(id) || "
+                        "document.getElementsByName(id).length)", fragment,
+                    ))
+                except Exception:
+                    pass
+            if not target_exists:
+                route_path += "#" + fragment
+        self.store.add_route(route_path, discovered_via="visit", triggers=triggers)
+
+    async def _has_html_document(self) -> bool:
+        try:
+            content_type = await self.page.evaluate("() => document.contentType")
+        except Exception:
+            return False
+        return content_type in {"text/html", "application/xhtml+xml"}
 
     def _admit_family_targets(self, targets: list[str]) -> list[str]:
         """Learn candidate URL structure without treating it as equivalence."""
@@ -783,7 +747,10 @@ class SpaNavigator:
                     continue
             buttons.append((btn, interaction_key))
 
-        buttons.sort(key=lambda item: not item[0].get("is_modal_close", False))
+        buttons.sort(key=lambda item: (
+            not item[0].get("is_modal_close", False),
+            bool(item[0].get("global_control")),
+        ))
         return buttons[0] if buttons else None
 
     def _modal_state_key(self, modal: dict, base_state: str) -> str:
@@ -1004,13 +971,20 @@ class SpaNavigator:
         # against every server route creates duplicate states such as
         # /server-page#/users and /panel#/users for the same application route.
         resolution_base = self.config.target_url if href.startswith("#") else base_url
-        full = urljoin(resolution_base, href)
-        parsed = urlparse(full)
+        try:
+            full = urljoin(resolution_base, href)
+            parsed = urlparse(full)
+        except ValueError:
+            return None
         if parsed.scheme not in {"http", "https"}:
             return None
         if not self.engine.scope.in_scope(full):
             return None
         if not self.engine.scope.allowed_by_robots(full):
+            return None
+        # Session-ending links can mutate state even when followed via GET.
+        skip, _ = self._interaction_policy.decide(full, structurally_non_mutating=True)
+        if skip:
             return None
         if is_static_asset(full) or has_repeating_segments(parsed.path):
             return None

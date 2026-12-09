@@ -1,7 +1,7 @@
 [project]
 name = "recon-agent"
 version = "0.1.0"
-description = "Hybrid recon agent — Playwright does the deterministic 95%, an LLM is called only when intelligence is needed."
+description = "Browser-based inventory of public SPA routes, API endpoints, and form metadata."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

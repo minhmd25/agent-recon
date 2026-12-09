@@ -34,12 +34,12 @@
     <a href="/server-page">Server Page</a>
     <a href="/anchor-page#section-one">Article section</a>
     <button id="logout-btn">Đăng xuất</button>
-    <button id="load-more" data-action="/api/items?page=2">Load more</button>
-    <button id="open-panel">Open Panel</button>
-    <button id="open-modal">Open Modal</button>
-    <button id="send-beacon">Send Beacon</button>
-    <button id="open-popup">Open Popup</button>
-    <button id="open-generic-dialog">Open Dialog</button>
+    <button id="load-more" aria-expanded="false" data-action="/api/items?page=2">Load more</button>
+    <button id="open-panel" aria-expanded="false">Open Panel</button>
+    <button id="open-page" aria-expanded="false" onclick="location.assign('/button-page')">Open Page</button>
+    <button id="open-modal" aria-expanded="false">Open Disclosure</button>
+    <button id="open-popup" aria-expanded="false">Open Popup</button>
+    <button id="open-generic-dialog" aria-expanded="false">Open Dialog</button>
     <button id="background-after-dialog">Background Action</button>
     <button id="hidden-control" style="display: none">Hidden Action</button>
     <button id="disabled-control" disabled>Disabled Action</button>

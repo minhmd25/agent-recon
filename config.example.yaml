@@ -1,8 +1,7 @@
 # Example config for recon-agent.
 # Run: python -m recon_agent --config config.example.yaml
 #
-# Experimental mode: full-feature by default. Everything below is OPTIONAL — the
-# only required field is target_url. Uncomment to tighten behavior.
+# Only target_url is required. This example uses anonymous, restricted mode.
 
 target_url: "https://example.test/"
 
@@ -16,17 +15,14 @@ headless: true             # set false to watch the browser
 scope:
   # hosts: []               # empty => derived from target_url's host
   enabled: true             # host scoping ON (stops crawl leaking to 3rd parties)
-  respect_robots: false     # experimental: ignore robots by default
+  respect_robots: true
 
 safety:
-  safe_mode: true         # true => click only structurally non-mutating controls
+  safe_mode: true          # only recognized navigation controls by default
   click_unclassified_controls: false
   # rate_limit_rps: 2       # safe_mode defaults to 2; set explicitly to override
-  submit_mutating_forms: false  # safe example; aggressive mode may set true
-  require_auth: false
 
-# Optional application/user policy. Core crawling has no built-in product or
-# language keyword lists; add local patterns only when the target needs them.
+# Optional application-specific rules.
 policy:
   interaction_allow_patterns: []
   interaction_deny_patterns: []
@@ -38,7 +34,7 @@ policy:
   challenge_status_codes: []
 
 budget:                     # convergence limits (NOT safety) — keep these
-  max_pages: 500
+  max_pages: 50
   max_depth: 6
   max_interactions_per_page: 50
   max_consecutive_interaction_failures: 5
@@ -61,20 +57,8 @@ budget:                     # convergence limits (NOT safety) — keep these
   max_llm_calls: 200
   max_llm_tokens: 500000
 
-# Authenticated recon (optional): log in with a credential before crawling so
-# the tool sees pages/endpoints only available to a logged-in user.
-auth:
-  enabled: false
-  username: null            # use a local untracked config for real credentials
-  password: null
-  # login_url: null         # null => use target_url (the page with the form)
-  # Field names are auto-detected from the login form; override if detection
-  # fails for an unusual form:
-  # username_field: "username"
-  # password_field: "password"
-
 llm:
-  enabled: true             # false => deterministic crawl only (0 token)
+  enabled: false
   provider: "anthropic"     # anthropic | openai-compatible | fake (tests)
   model: "claude-opus-4-8"  # for a relay, use the model id exposed by that relay
   # Custom endpoint (relay). The model talks to this URL. Leave null to use the
@@ -92,7 +76,5 @@ llm:
   max_tokens_per_call: 1024
   request_timeout_seconds: 60
   max_retries: 2
-  max_form_repair_attempts: 2
   max_js_enrichment_calls: 5
   max_js_enrichment_seconds: 30
-  form_field_threshold: 3   # forms with more fields than this -> LLM fill

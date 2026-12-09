@@ -74,3 +74,5 @@ def test_extract_sitemap_and_oidc():
 def test_graphql_recognition_is_conservative():
     assert looks_like_graphql('{"errors":[{"message":"query required"}]}') is True
     assert looks_like_graphql("<html>ordinary SPA</html>") is False
+    assert looks_like_graphql('{"data": [{"id": 1}]}') is False
+    assert looks_like_graphql('{"errors": [{"message": "Not found"}]}') is False

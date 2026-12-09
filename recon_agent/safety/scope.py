@@ -1,17 +1,4 @@
-"""Scope guard (plan §5.1) — one of the two always-on protections.
-
-Scope is *not* an ethics gate; it keeps the crawl from leaking onto real
-third-party domains (which would both pollute the results and hit hosts the
-operator never meant to touch). In experimental mode it is deliberately wide:
-
-  - host allow-list ONLY (default = the target's host). Every path inside an
-    allowed host is fair game — no path-prefix restriction.
-  - robots.txt is ignored by default; `--respect-robots` (scope.respect_robots)
-    flips it back on.
-
-`--no-scope` (scope.enabled = False) disables the host check entirely, e.g. to
-follow a cross-domain redirect on purpose.
-"""
+"""Hostname scoping and robots.txt rules for browser navigation."""
 
 from __future__ import annotations
 
@@ -124,7 +111,7 @@ class ScopeGuard:
     def allowed_by_robots(self, url: str) -> bool:
         """True unless robots is respected AND the path is under a Disallow rule.
 
-        - respect_robots False -> always True (experimental default).
+        - respect_robots False -> always True.
         - Matching follows the robots prefix convention: a Disallow value is a
           prefix of the request path. ``*`` wildcards inside the value are
           supported (translated to a regex); a trailing ``$`` anchors the end.

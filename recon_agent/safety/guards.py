@@ -1,8 +1,8 @@
-"""Vocabulary-free interaction policy.
+"""Interaction policy for public browser navigation.
 
 The crawler core trusts browser semantics (for example a tab/disclosure or a
-dialog close control). Product- or language-specific copy belongs to optional
-user policy in configuration, never to a built-in keyword list.
+dialog close control). The default session-ending guard applies in every mode;
+application-specific rules belong in configuration.
 """
 
 from __future__ import annotations
@@ -10,6 +10,11 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+
+_SESSION_END = re.compile(
+    r"\b(?:log\s*[-_]?\s*out|sign\s*[-_]?\s*out|đăng\s*[-_]?\s*xuất)\b",
+    re.IGNORECASE,
+)
 
 
 def _compile(patterns: Iterable[str]) -> tuple[re.Pattern[str], ...]:
@@ -52,6 +57,8 @@ class InteractionPolicy:
         value = text or ""
         if self._matches(self.always_deny_patterns, value):
             return True, "policy-always-deny"
+        if _SESSION_END.search(value):
+            return True, "session-ending-action"
         if not self.safe_mode:
             return False, ""
         if self._matches(self.deny_patterns, value):

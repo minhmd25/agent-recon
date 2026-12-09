@@ -46,7 +46,7 @@ class ApiEndpoint:
     # real (the app actually called it). A DOM attribute is weaker, and a regex
     # guess pulled from a JS bundle is the weakest (may be dead code / a template
     # fragment). When the same endpoint is seen multiple ways, keep the strongest.
-    _SOURCE_RANK = {"network": 4, "api_spec": 3, "dom_attr": 2, "js_bundle": 1}
+    _SOURCE_RANK = {"network": 5, "api_spec": 4, "runtime_call": 3, "dom_attr": 2, "js_bundle": 1}
 
     def merge(self, other: ApiEndpoint) -> None:
         """Fold another observation of the same endpoint into this one."""

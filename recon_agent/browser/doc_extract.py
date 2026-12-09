@@ -39,11 +39,15 @@ def _origin(url: str) -> str:
 
 def _render_server_url(server: dict) -> str:
     raw = str(server.get("url") or "")
-    variables = server.get("variables") or {}
+    variables = server.get("variables")
+    if not isinstance(variables, dict):
+        variables = {}
 
     def replace(match: re.Match) -> str:
-        item = variables.get(match.group(1)) or {}
-        return str(item.get("default") or "")
+        item = variables.get(match.group(1))
+        if isinstance(item, dict) and "default" in item:
+            return str(item["default"])
+        return ""
 
     return re.sub(r"\{([^{}]+)\}", replace, raw)
 
@@ -104,7 +108,9 @@ def _request_body_names(operation: dict) -> set[str]:
 def extract_openapi_endpoints(text: str, document_url: str) -> list[DeclaredEndpoint]:
     """Parse OpenAPI 3.x or Swagger 2.x paths; reject ordinary JSON/HTML."""
     spec = _mapping(text)
-    if not spec or not (spec.get("openapi") or spec.get("swagger")):
+    if not spec or not (
+        str(spec.get("openapi", "")).startswith("3.") or str(spec.get("swagger")) == "2.0"
+    ):
         return []
     paths = spec.get("paths")
     if not isinstance(paths, dict):
@@ -113,11 +119,11 @@ def extract_openapi_endpoints(text: str, document_url: str) -> list[DeclaredEndp
     base = _api_base(spec, document_url)
     found: list[DeclaredEndpoint] = []
     for path, path_item in paths.items():
-        if not isinstance(path, str) or not isinstance(path_item, dict):
+        if not isinstance(path, str) or not path.startswith("/") or not isinstance(path_item, dict):
             continue
         shared = _parameter_names(path_item.get("parameters"))
         for method, operation in path_item.items():
-            if method.lower() not in _HTTP_METHODS or not isinstance(operation, dict):
+            if method not in _HTTP_METHODS or not isinstance(operation, dict):
                 continue
             names = set(shared)
             names.update(_parameter_names(operation.get("parameters")))
@@ -176,7 +182,12 @@ def extract_oidc_endpoints(text: str) -> list[DeclaredEndpoint]:
 def looks_like_graphql(text: str) -> bool:
     """Conservative recognition for a GraphQL response or interactive console."""
     document = _mapping(text)
-    if document and ("data" in document or "errors" in document):
-        return True
+    if document:
+        errors = document.get("errors")
+        if isinstance(errors, list):
+            for error in errors:
+                message = error.get("message") if isinstance(error, dict) else None
+                if isinstance(message, str) and re.search(r"\b(?:graphql|query required)\b", message, re.I):
+                    return True
     lowered = (text or "").lower()
     return "graphiql" in lowered or "graphql playground" in lowered

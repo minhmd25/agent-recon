@@ -44,7 +44,7 @@ def test_weak_bodyless_observation_merges_into_richer_signature():
     for weak_first in (True, False):
         s = EndpointStore()
         observations = [
-            {},
+            {"source": "runtime_call"},
             {
                 "param_names": ("operationName", "query"),
                 "operation_names": ("ListUsers",),

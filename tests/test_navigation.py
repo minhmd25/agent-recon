@@ -392,6 +392,7 @@ async def test_low_yield_click_streak_stops_page_exploration(monkeypatch):
             "text": f"Button {index}",
             "visible": True,
             "enabled": True,
+            "is_navigation_control": True,
         }
         for index in range(10)
     ]

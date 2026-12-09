@@ -16,6 +16,7 @@ Valid credential: alice / s3cret.
 
 from __future__ import annotations
 
+import argparse
 import json
 import threading
 from collections import Counter
@@ -95,6 +96,12 @@ class _Handler(BaseHTTPRequestHandler):
                 b"</body></html>"
             )
             return self._send(200, body, "text/html")
+
+        if path == "/button-page":
+            return self._send(200, b'<a href="/button-child">Next page</a>', "text/html")
+
+        if path == "/button-child":
+            return self._send(200, b"<h1>Next page</h1>", "text/html")
 
         if path == "/robots.txt":
             return self._send(200, b"User-agent: *\nDisallow: /private\n", "text/plain")
@@ -215,3 +222,20 @@ class FixtureServer:
     def __exit__(self, *exc) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the local demo SPA and mock API.")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), _Handler) as server:
+        server.request_counts = Counter()
+        print(f"Fixture: http://127.0.0.1:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

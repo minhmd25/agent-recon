@@ -1,15 +1,15 @@
 """End-to-end test: full pipeline against the offline fixture SPA.
 
-Runs with LLM disabled (fake/off) so it is deterministic and offline. Asserts:
+Runs without credentials or LLM. Asserts:
   - dynamic XHR/fetch endpoints are discovered (not in static HTML)
   - id segments are templated ({id})
-  - a configured session-ending control is NOT clicked
+  - forms are inventoried without submitting them
   - reports are written
 """
 
 import pytest
 
-from recon_agent.config import LLMConfig, ReconConfig
+from recon_agent.config import ReconConfig
 from recon_agent.orchestrator import ReconOrchestrator
 from tests.fixtures.server import FixtureServer
 
@@ -21,28 +21,21 @@ async def test_full_pipeline_offline(tmp_path):
             target_url=server.base_url,
             output_dir=str(tmp_path),
         )
-        config.llm = LLMConfig(enabled=False)
-        config.headless = True
-        config.budget.max_pages = 30
-        config.networkidle_ms = 1500
+        config.budget.max_pages = 15
+        config.networkidle_ms = 850
         config.policy.passive_probe_paths = ["/sitemap.xml", "/openapi.json"]
-        config.policy.interaction_always_deny_patterns = [r"Đăng\s+xuất"]
 
         result = await ReconOrchestrator(config).run()
 
-        # A form submit must not be repeated by the generic button crawler.
-        assert server.request_counts["/api/v1/users/invite"] == 1
-        # Complex controls must be handled by check/select/set_input_files and
-        # still produce exactly one real request.
-        assert server.request_counts["/api/v1/users/preferences"] == 1
-        # Generic modal handling must dismiss the overlay before continuing,
-        # without activating its commercial CTA, background, or scroll loop.
-        assert server.request_counts["/api/modal/closed"] == 1
+        assert server.request_counts["/api/v1/users/invite"] == 0
+        assert server.request_counts["/api/v1/users/preferences"] == 0
+        assert server.request_counts["/api/v1/users/override"] == 0
+        assert server.request_counts["/api/v1/search"] == 0
         assert server.request_counts["/api/modal/commercial-action"] == 0
         assert server.request_counts["/api/modal/background-blocked"] == 0
-        assert server.request_counts["/api/modal/background-after-close"] == 1
         assert server.request_counts["/api/modal/scrolled-while-open"] == 0
         assert server.request_counts["/api/hidden/should-not-run"] == 0
+        assert server.request_counts["/api/v1/logout"] == 0
 
     export = result["export"]
     endpoints = export["api_endpoints"]
@@ -57,16 +50,17 @@ async def test_full_pipeline_offline(tmp_path):
     assert any(t.endswith("/api/v1/notifications") for t in net_templates), net_templates
     # hash-route #/post/* navigation fired these
     assert any("posts/hello-world" in t for t in net_templates), net_templates
-    # load-more BUTTON click revealed this (not in initial DOM)
+    # Recognized disclosure reveals an API request through the browser.
     assert any("/api/items" in t for t in net_templates), net_templates
-    # aggressive form submit (mutating POST) actually happened
-    assert any(e["method"] == "POST" and "users/invite" in e["url_template"]
-               for e in endpoints if e["source"] == "network"), net_templates
-    assert any(
-        e["method"] == "POST" and "users/preferences" in e["url_template"]
-        for e in endpoints
-        if e["source"] == "network"
-    ), net_templates
+    forms = {form["action"].removeprefix(server.base_url): form for form in export["forms"]}
+    assert forms["/api/v1/users/invite"]["method"] == "post"
+    assert forms["/api/v1/users/preferences"]["method"] == "post"
+    override = forms["/api/v1/users/override"]
+    assert override["method"] == "post"
+    assert override["side_effect"] == "mutating"
+    assert all(not form["submitted"] and form["skip_reason"] == "inventory only"
+               for form in forms.values())
+    assert all("value" not in field for form in forms.values() for field in form["fields"])
 
     # --- id templating: users/42 and users/99 dedup to one {id} --------------
     user_id_eps = [t for t in net_templates if "/api/v1/users/" in t]
@@ -87,10 +81,7 @@ async def test_full_pipeline_offline(tmp_path):
     assert any(t.endswith("/sitemap-only") for t in templates), templates
     assert not any(t.endswith("/swagger.json") for t in templates), templates
     assert any(t.endswith("/api/modal/deep") for t in net_templates), net_templates
-    assert any(
-        e["method"] == "POST" and e["url_template"].endswith("/api/beacon")
-        for e in endpoints
-    )
+    assert any(t.endswith("/api/beacon") for t in templates), templates
     assert any(
         e["resource_type"] == "eventsource" and e["url_template"].endswith("/api/events")
         for e in endpoints
@@ -136,8 +127,10 @@ async def test_full_pipeline_offline(tmp_path):
     # cross-document section link is collapsed to /anchor-page and its local
     # #section-one/#section-two links must not enter the crawl queue.
     assert not any("section-one" in r or "section-two" in r for r in route_templates)
+    assert "/anchor-page" in route_templates
+    assert {"/button-page", "/button-child"} <= route_templates
 
-    # --- configured session-ending action must NOT have been clicked ---------
+    # --- session-ending action blocked with no target-specific policy --------
     actions = export["actions"]
     logout_clicks = [
         a for a in actions
@@ -151,10 +144,12 @@ async def test_full_pipeline_offline(tmp_path):
     skipped = [
         a
         for a in actions
-        if not a["performed"] and a["reason"] == "policy-always-deny"
+        if not a["performed"] and a["reason"] == "session-ending-action"
     ]
     assert skipped, "expected a policy-skipped action in the audit log"
 
     # --- reports written ------------------------------------------------------
     assert result["json_path"]
     assert result["md_path"]
+    assert result["meta"]["authenticated"] is False
+    assert result["meta"]["llm_calls"] == 0

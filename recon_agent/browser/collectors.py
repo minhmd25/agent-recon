@@ -188,6 +188,7 @@ class NetworkCollector:
                 return
             method = "WS" if rtype == "websocket" else request.method
             semantic_type = _semantic_resource_type(rtype, request.headers)
+            post_data = request.post_data
             endpoint = self.store.add_api(
                 method,
                 url,
@@ -195,10 +196,10 @@ class NetworkCollector:
                 source="network",
                 param_names=_param_names(
                     url,
-                    request.post_data,
+                    post_data,
                     request.headers.get("content-type", ""),
                 ),
-                operation_names=_operation_names(request.post_data),
+                operation_names=_operation_names(post_data),
             )
             self._observed_endpoint_keys.append(endpoint.key())
         except Exception:
@@ -228,6 +229,9 @@ class NetworkCollector:
                 url,
                 response.status,
                 getattr(response, "headers", {}).get("content-type", ""),
+                param_names=_param_names(
+                    url, req.post_data, req.headers.get("content-type", "")
+                ),
             )
         except Exception:
             pass
@@ -244,25 +248,28 @@ class NetworkCollector:
 async def drain_init_calls(page, store: EndpointStore, scope: ScopeGuard) -> None:
     """Read window.__recon.calls (from init_scripts.js) for call-site supplement.
 
-    Most of these already appear via _on_request; this catches aborted/early
-    calls and is deduped by the store. Safe to call repeatedly.
+    Browser events establish network evidence. Calls from this hook are
+    candidates unless a matching network observation corroborates them.
     """
     try:
         data = await page.evaluate(
-            "() => (window.__recon && window.__recon.calls) ? window.__recon.calls : []"
+            "() => Array.isArray(window.__recon?.calls) ? window.__recon.calls.splice(0) : []"
         )
     except Exception:
         return
     for call in data or []:
-        url = call.get("url")
-        if not url:
+        if not isinstance(call, dict):
             continue
-        # resolve relative URLs against the page
+        url = call.get("url")
+        if not isinstance(url, str) or not url:
+            continue
         try:
-            abs_url = await page.evaluate("(u) => new URL(u, location.href).href", url)
-        except Exception:
-            abs_url = url
-        if not scope.in_scope(abs_url):
+            abs_url = urljoin(page.url, url)
+            if urlsplit(abs_url).scheme not in {"http", "https", "ws", "wss"}:
+                continue
+            if not scope.in_scope(abs_url) or not scope.allowed_by_robots(abs_url):
+                continue
+        except ValueError:
             continue
         call_type = call.get("type") or "xhr"
         rtype = {
@@ -274,7 +281,7 @@ async def drain_init_calls(page, store: EndpointStore, scope: ScopeGuard) -> Non
             call.get("method", "GET") or "GET",
             abs_url,
             resource_type=rtype,
-            source="network",
+            source="runtime_call",
         )
 
 
@@ -285,7 +292,7 @@ async def drain_routes(page, store: EndpointStore) -> list[str]:
     """
     try:
         data = await page.evaluate(
-            "() => (window.__recon && window.__recon.routes) ? window.__recon.routes : []"
+            "() => Array.isArray(window.__recon?.routes) ? window.__recon.routes.splice(0) : []"
         )
     except Exception:
         return []
